@@ -1,0 +1,28 @@
+[package]
+name = "runvault"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Scoped local credential proxy for agent workloads"
+repository = "https://github.com/tsilva/runvault"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rcgen = { version = "0.13", features = ["x509-parser"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "process", "io-util", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "1"
+
+[profile.dev]
+debug = 0
