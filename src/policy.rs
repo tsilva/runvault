@@ -41,6 +41,11 @@ pub enum Route {
         host: String,
         path: String,
     },
+    GoogleSheetsRead {
+        spreadsheet_id: String,
+        service_account: String,
+        placeholder: String,
+    },
 }
 
 pub fn word(s: &str) -> bool {
@@ -115,6 +120,27 @@ impl Policy {
                         .is_some_and(|s| s.split('/').all(word))
                 );
             }
+            Route::GoogleSheetsRead {
+                spreadsheet_id,
+                service_account,
+                placeholder,
+            } => {
+                let (account, project) = service_account
+                    .split_once('@')
+                    .and_then(|(account, domain)| {
+                        domain
+                            .strip_suffix(".iam.gserviceaccount.com")
+                            .map(|project| (account, project))
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("invalid Google service account"))?;
+                ensure!(word(account) && word(project) && !service_account.contains('_'));
+                ensure!(
+                    word(spreadsheet_id)
+                        && word(placeholder)
+                        && placeholder.ends_with("_placeholder")
+                );
+                ensure!(self.max_seconds <= 1800);
+            }
         }
         Ok(())
     }
@@ -126,6 +152,7 @@ impl Route {
                 endpoint.to_string()
             }
             Self::HttpsRead { host, .. } => host.clone(),
+            Self::GoogleSheetsRead { .. } => crate::sheets::HOST.into(),
         }
     }
     pub fn path(&self) -> String {
@@ -133,18 +160,22 @@ impl Route {
             Self::DstackAdmission { project, .. } => format!("/api/project/{project}/"),
             Self::DstackStatus { project, .. } => format!("/api/project/{project}/runs/get"),
             Self::HttpsRead { path, .. } => path.clone(),
+            Self::GoogleSheetsRead { spreadsheet_id, .. } => {
+                format!("/v4/spreadsheets/{spreadsheet_id}")
+            }
         }
     }
     pub fn methods(&self) -> &'static [&'static str] {
         match self {
             Self::DstackStatus { .. } | Self::DstackAdmission { .. } => &["POST"],
             Self::HttpsRead { .. } => &["GET", "HEAD"],
+            Self::GoogleSheetsRead { .. } => &["GET"],
         }
     }
     pub fn url(&self) -> String {
         let scheme = match self {
             Self::DstackStatus { .. } | Self::DstackAdmission { .. } => "http",
-            Self::HttpsRead { .. } => "https",
+            Self::HttpsRead { .. } | Self::GoogleSheetsRead { .. } => "https",
         };
         format!("{scheme}://{}{}", self.authority(), self.path())
     }
@@ -165,7 +196,7 @@ impl Route {
                 }));
                 Ok(Some(q.run_name))
             }
-            Self::HttpsRead { .. } => {
+            Self::HttpsRead { .. } | Self::GoogleSheetsRead { .. } => {
                 ensure!(body.is_empty());
                 Ok(None)
             }

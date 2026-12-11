@@ -70,7 +70,10 @@ impl CliSource {
             cache: Mutex::new(None),
         })
     }
-    async fn read(&self) -> Result<Secret> {
+    pub(crate) async fn read_json(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.read_bytes(65_536).await
+    }
+    async fn read_bytes(&self, limit: u64) -> Result<Zeroizing<Vec<u8>>> {
         let c = self.config.clone();
         let uid = self.uid;
         tokio::task::spawn_blocking(move || verify_binary(&c.executable, &c.sha256, uid)).await??;
@@ -102,11 +105,11 @@ impl CliSource {
             cmd.arg(format!("--profile={profile}"));
         }
         let mut child = cmd.spawn()?;
-        let mut pipe = child.stdout.take().context("missing pipe")?.take(8195);
+        let mut pipe = child.stdout.take().context("missing pipe")?.take(limit + 1);
         let mut buffer = Zeroizing::new(Vec::new());
         let result = timeout(Duration::from_secs(10), async {
             pipe.read_to_end(&mut buffer).await?;
-            ensure!(buffer.len() <= 8194);
+            ensure!(buffer.len() as u64 <= limit);
             ensure!(child.wait().await?.success());
             Ok::<_, anyhow::Error>(())
         })
@@ -115,6 +118,10 @@ impl CliSource {
             let _ = child.kill().await;
             anyhow::bail!("CLI lookup unavailable")
         }
+        Ok(buffer)
+    }
+    async fn read(&self) -> Result<Secret> {
+        let buffer = self.read_bytes(8194).await?;
         let raw = std::str::from_utf8(&buffer)?;
         let value = raw
             .strip_suffix("\r\n")

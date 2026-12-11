@@ -41,7 +41,7 @@ mod mac {
         broker_sha256: String,
         policy_sha256: String,
         login: Login,
-        ssh: ManagedSsh,
+        ssh: Option<ManagedSsh>,
         scheduling: Option<crate::admission::Config>,
     }
     fn private_file(path: &Path, uid: u32) -> Result<Vec<u8>> {
@@ -104,13 +104,17 @@ mod mac {
         policy.validate()?;
         ensure!(policy.issuer_uid == uid);
         let scheduling = match (&policy.route, reg.scheduling) {
-            (Route::DstackStatus { .. }, None) => None,
+            (Route::DstackStatus { .. }, None) | (Route::GoogleSheetsRead { .. }, None) => None,
             (Route::DstackAdmission { .. }, Some(config)) => Some(
                 crate::admission::Scheduling::new(&policy, &reg.login, config)?,
             ),
             _ => bail!("mismatched registration"),
         };
-        reg.ssh.validate()?;
+        let sheets = matches!(policy.route, Route::GoogleSheetsRead { .. });
+        ensure!(sheets == reg.ssh.is_none());
+        if let Some(ssh) = &reg.ssh {
+            ssh.validate()?;
+        }
         let source = CliSource::new(reg.login, policy.source.clone(), uid)?;
         let ca = dir.join("ca.pem");
         let account = policy.bundle_id.to_string();
@@ -134,6 +138,9 @@ mod mac {
         if scheduling.is_some() {
             hosts.extend(["api.cloudflare.com", "api.github.com", "github.com"].map(str::to_owned));
         }
+        if sheets {
+            hosts.push(crate::sheets::HOST.into());
+        }
         let trust = Trust::new(hosts, Some((&public, std::str::from_utf8(&key)?)))?;
         let socket = dir.join("issuer.sock");
         if let Ok(metadata) = socket.symlink_metadata() {
@@ -151,17 +158,29 @@ mod mac {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(if scheduling.is_some() {
                 90
+            } else if sheets {
+                35
             } else {
                 12
             }))
             .build()?;
+        let source: Box<dyn crate::source::SecretSource> = match &policy.route {
+            Route::GoogleSheetsRead {
+                service_account, ..
+            } => Box::new(crate::sheets::GoogleTokens::new(
+                source,
+                client.clone(),
+                service_account,
+            )),
+            _ => Box::new(source),
+        };
         let broker = Arc::new(Broker {
             policy,
-            source: Box::new(source),
+            source,
             client,
             sessions: Default::default(),
             trust,
-            transport: Some(reg.ssh),
+            transport: reg.ssh,
             scheduling,
         });
         serve(broker, &socket).await?;

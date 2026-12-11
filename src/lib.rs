@@ -6,6 +6,7 @@ pub mod policy;
 pub mod r2;
 pub mod server;
 pub mod sessions;
+mod sheets;
 pub mod source;
 pub mod tls;
 pub mod transport;

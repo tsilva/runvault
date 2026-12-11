@@ -245,6 +245,47 @@ impl Broker {
             if let Some(s) = &self.scheduling {
                 return s.https(self, req, token, &bundle, host).await;
             }
+            if let Route::GoogleSheetsRead {
+                spreadsheet_id,
+                placeholder,
+                ..
+            } = route
+            {
+                ensure!(host == crate::sheets::HOST && method == hyper::Method::GET);
+                ensure!(
+                    header_one(&req, header::AUTHORIZATION)? == format!("Bearer {placeholder}")
+                );
+                let target = crate::sheets::target(route, uri)?;
+                ensure!(body(req).await?.is_empty());
+                let Ok(value) = self.source.resolve().await else {
+                    eprintln!("event=source_failed provider=google_sheets");
+                    return Ok(deny(502));
+                };
+                ensure!(self.auth(token)? == id);
+                let Ok(result) = self
+                    .client
+                    .get(target)
+                    .bearer_auth(value.as_str())
+                    .send()
+                    .await
+                else {
+                    return Ok(deny(502));
+                };
+                let status = result.status();
+                eprintln!("event=sheets_read session={id} status={}", status.as_u16());
+                if status != 200 {
+                    return Ok(deny(if status.is_redirection() {
+                        502
+                    } else {
+                        status.as_u16()
+                    }));
+                }
+                let raw = limited(result, 32 * 1024 * 1024).await?;
+                let data: Value = serde_json::from_slice(&raw)?;
+                ensure!(data["spreadsheetId"] == *spreadsheet_id);
+                ensure!(!data.to_string().contains(value.as_str()));
+                return Ok(response(200, data));
+            }
             ensure!(matches!(route, Route::HttpsRead { .. }) && host == route.authority());
         } else {
             if let Some(s) = &self.scheduling {

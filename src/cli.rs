@@ -134,6 +134,10 @@ async fn start(a: &Args) -> Result<i32> {
     drop(raw);
     let p = b.policy;
     p.validate()?;
+    ensure!(!matches!(
+        p.route,
+        crate::policy::Route::GoogleSheetsRead { .. }
+    ));
     let socket = Path::new(a.get("--socket")?);
     if let Ok(dir) = a.get("--data-dir") {
         ensure!(socket.parent() == Some(Path::new(dir)))

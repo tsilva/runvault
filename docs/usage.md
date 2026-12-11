@@ -20,12 +20,12 @@ Keep the following files together in a private, canonical directory owned by
 the issuer. Registration and policy must be regular files with mode 0600.
 
 * `policy.json` contains the [reviewed policy](../examples/status-policy.json).
-  Use the dstack status route for a reader or the admission route below for scheduling.
+  Use the route for the service this broker owns.
 * `registration.json` includes the installed absolute `broker` path,
   `broker_sha256`, `policy_sha256`, a `login` object with absolute
   `executable`, `sha256`, `home` and optional CLI `profile`, and an `ssh`
   object with the managed public host `alias` and absolute master socket
-  `control`. SHA-256 values are lowercase hexadecimal. Review these pins
+  `control` for dstack routes. SHA-256 values are lowercase hexadecimal. Review these pins
   independently and pin the registration digest in the host service manager.
 
 Run `runvault agent-vault verify-registration --registration PATH --registration-sha256 HEX`
@@ -50,6 +50,33 @@ coordinator on the remote host. The broker sends a single HTTP request over
 an OpenSSH stdio channel through the existing managed master. No local
 coordinator listener is used. Configure an SSH alias that refuses independent
 authentication when its master is down. The read-only broker allows only its fixed status endpoint. The admission broker separately validates coordinator operations.
+
+## Google Sheets read access
+
+Use the `google-sheets-read` route with `spreadsheet_id`, `service_account`, and
+the public `placeholder` used by the client. Omit `ssh` and `scheduling` from
+the macOS registration. Set `source` to the reviewed Infisical record for the
+Google impersonation grant, and pin the registration and a dedicated public CA
+the same way as other local routes.
+
+The registered Secret Manager record must hold an `authorized_user` source
+inside an `impersonated_service_account` configuration with an empty delegation
+chain and the exact registered Google IAM target. Runvault refreshes the source
+via the fixed Google OAuth endpoint, then asks IAM for a 15-minute
+`spreadsheets.readonly` token. It keeps the token in memory and renews on demand,
+starting five minutes before expiry. The OAuth and IAM endpoints are private
+broker operations. [Google IAM token reference](https://docs.cloud.google.com/iam/docs/reference/credentials/rest/v1/projects.serviceAccounts/generateAccessToken)
+
+The proxy allows authenticated GET requests to the registered workbook's
+metadata and `values:batchGet` endpoints. Metadata requests must select the
+spreadsheet ID or the ID and sheet grid properties. Batch reads require explicit
+sheet-qualified A1 ranges and accept the supported Sheets render options.
+[Google Sheets batch-read reference](https://developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets.values/batchGet)
+
+Set the Runbox provider to `runvault` and pin the broker executable, issuer
+socket and CA in its machine runtime. For online readiness, use a workbook
+identity probe with `fields=spreadsheetId&includeGridData=false`. The client
+supplies the public placeholder and receives a process-local proxy session.
 
 ## GradLab shared scheduling
 
