@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "profiles": [],
+  "sources": [
+    {
+      "path": "image-assets/sources/logo-source.png",
+      "sha256": "c96e2f25a757987af07a64e2dbcfa1d3cf3bb234f131a9976f08e88240705cd6",
+      "generatedAt": "2026-12-11T15:37:34.430775441Z",
+      "evidence": "Embedded PNG Content Credentials, c2pa.actions.v2 / c2pa.created (ChatGPT, gpt-image). Signature not independently verified."
+    },
+    {
+      "path": "image-assets/sources/icon-source.png",
+      "sha256": "8379ada85321f85f2417df1ebcb3012ba6023207f588b4f936406fb1f1990c76",
+      "generatedAt": "2026-12-11T15:38:36.256995440Z",
+      "evidence": "Embedded PNG Content Credentials, c2pa.actions.v2 / c2pa.created (ChatGPT, gpt-image). Signature not independently verified."
+    }
+  ],
+  "exports": [
+    {
+      "role": "readme-logo",
+      "path": "logo.png",
+      "sha256": "b1b8fd0308b96626bc0a31cb8d1b229e1408cd97876174fcf7bc19b174f37aa9",
+      "source": "image-assets/sources/logo-source.png"
+    },
+    {
+      "role": "logo",
+      "path": "image-assets/logo/logo-1024.png",
+      "sha256": "894cc479f772c14b76374391f3ea6e3f0a77af3d649882af1d6883b1bc8e440b",
+      "source": "image-assets/sources/logo-source.png"
+    },
+    {
+      "role": "icon",
+      "path": "image-assets/icon/icon-1024.png",
+      "sha256": "36d02276ebda181d76257e41f5d0dbe1a98726c33968ae1836df6f99588543fa",
+      "source": "image-assets/sources/icon-source.png"
+    }
+  ]
+}

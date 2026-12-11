@@ -1,4 +1,6 @@
 <p align="center">
+  <img src="logo.png" alt="Runvault" width="192" />
+  <br />
   <!-- repo-tagline:start -->
   <strong>🔐 Give agents scoped access without sharing service keys 🔑</strong>
   <!-- repo-tagline:end -->
