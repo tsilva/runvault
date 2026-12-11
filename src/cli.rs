@@ -62,9 +62,23 @@ impl Args {
                     ensure!(inline.is_none());
                     String::new()
                 }
-                "--socket" | "--domain" | "--project-id" | "--access-bundle" | "--ttl"
-                | "--proxy" | "--ca-file" | "--ca-fingerprint" | "--output" | "--telemetry"
-                | "--log-level" | "--data-dir" | "--port" | "--listen-host" | "--ca-cert" => {
+                "--registration"
+                | "--registration-sha256"
+                | "--socket"
+                | "--domain"
+                | "--project-id"
+                | "--access-bundle"
+                | "--ttl"
+                | "--proxy"
+                | "--ca-file"
+                | "--ca-fingerprint"
+                | "--output"
+                | "--telemetry"
+                | "--log-level"
+                | "--data-dir"
+                | "--port"
+                | "--listen-host"
+                | "--ca-cert" => {
                     let value = inline.or_else(|| iter.next()).context("flag")?;
                     ensure!(!value.is_empty() && !value.starts_with('-'));
                     value
@@ -175,6 +189,8 @@ async fn start(a: &Args) -> Result<i32> {
         policy: p,
         client,
         source: Box::new(source),
+        transport: None,
+        scheduling: None,
         sessions: Default::default(),
         trust,
     });
@@ -314,11 +330,24 @@ pub async fn entry() -> Result<i32> {
     let words = a.words.iter().map(|s| s.as_str()).collect::<Vec<_>>();
     if a.flags.contains_key("--help") {
         println!(
-            "runvault agent-vault <proxy|run|sessions create|sessions revoke> --socket PATH\nSee docs/usage.md for trusted bootstrap and policy requirements."
+            "runvault agent-vault <proxy|run|sessions create|sessions revoke> --socket PATH\nrunvault agent-vault <init-ca|verify-registration|proxy> --registration PATH --registration-sha256 HEX (macOS)\nSee docs/usage.md for trusted bootstrap and policy requirements."
         );
         return Ok(0);
     }
     match words.as_slice() {
+        [
+            "agent-vault",
+            action @ ("proxy" | "init-ca" | "verify-registration"),
+        ] if a.flags.contains_key("--registration") => {
+            a.allow(&["--registration", "--registration-sha256"])?;
+            ensure!(a.child.is_empty());
+            return crate::local::run(
+                action,
+                Path::new(a.get("--registration")?),
+                a.get("--registration-sha256")?,
+            )
+            .await;
+        }
         ["agent-vault", "proxy"] => return start(&a).await,
         ["agent-vault", "run"]
         | ["agent-vault", "sessions", "create"]

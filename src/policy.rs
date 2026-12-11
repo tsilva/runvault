@@ -33,6 +33,10 @@ pub enum Route {
         endpoint: SocketAddrV4,
         project: String,
     },
+    DstackAdmission {
+        endpoint: SocketAddrV4,
+        project: String,
+    },
     HttpsRead {
         host: String,
         path: String,
@@ -78,13 +82,22 @@ impl Policy {
         );
         ensure!((60..=28800).contains(&self.max_seconds));
         match &self.route {
-            Route::DstackStatus { endpoint, project } => {
+            Route::DstackStatus { endpoint, project }
+            | Route::DstackAdmission { endpoint, project } => {
                 ensure!(
                     endpoint.ip().is_loopback()
                         && endpoint.port() >= 1024
                         && endpoint != &self.proxy
                 );
-                ensure!(word(project) && self.max_seconds <= 300);
+                ensure!(
+                    word(project)
+                        && self.max_seconds
+                            <= if matches!(self.route, Route::DstackAdmission { .. }) {
+                                2700
+                            } else {
+                                300
+                            }
+                );
             }
             Route::HttpsRead { host, path } => {
                 ensure!(
@@ -109,25 +122,28 @@ impl Policy {
 impl Route {
     pub fn authority(&self) -> String {
         match self {
-            Self::DstackStatus { endpoint, .. } => endpoint.to_string(),
+            Self::DstackStatus { endpoint, .. } | Self::DstackAdmission { endpoint, .. } => {
+                endpoint.to_string()
+            }
             Self::HttpsRead { host, .. } => host.clone(),
         }
     }
     pub fn path(&self) -> String {
         match self {
+            Self::DstackAdmission { project, .. } => format!("/api/project/{project}/"),
             Self::DstackStatus { project, .. } => format!("/api/project/{project}/runs/get"),
             Self::HttpsRead { path, .. } => path.clone(),
         }
     }
     pub fn methods(&self) -> &'static [&'static str] {
         match self {
-            Self::DstackStatus { .. } => &["POST"],
+            Self::DstackStatus { .. } | Self::DstackAdmission { .. } => &["POST"],
             Self::HttpsRead { .. } => &["GET", "HEAD"],
         }
     }
     pub fn url(&self) -> String {
         let scheme = match self {
-            Self::DstackStatus { .. } => "http",
+            Self::DstackStatus { .. } | Self::DstackAdmission { .. } => "http",
             Self::HttpsRead { .. } => "https",
         };
         format!("{scheme}://{}{}", self.authority(), self.path())
@@ -139,6 +155,7 @@ impl Route {
             run_name: String,
         }
         match self {
+            Self::DstackAdmission { .. } => anyhow::bail!("requires registered scheduling"),
             Self::DstackStatus { .. } => {
                 let q: Query = serde_json::from_slice(body)?;
                 ensure!(q.run_name.strip_prefix("gradlab-").is_some_and(|v| {

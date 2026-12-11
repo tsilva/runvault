@@ -1,27 +1,20 @@
 use runvault::{
+    login::{CliSource, Login},
     policy::{Policy, duration},
     server::{Broker, serve},
     sessions::Sessions,
-    source::{Secret, SecretSource},
     tls::Trust,
 };
 use serde_json::json;
 use std::{
     fs,
-    future::Future,
     os::unix::fs::{MetadataExt, PermissionsExt},
-    pin::Pin,
     sync::Arc,
     time::Duration,
 };
 use uuid::Uuid;
 
-struct Fake;
-impl SecretSource for Fake {
-    fn resolve(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<Secret>> + Send + '_>> {
-        Box::pin(async { Ok(Secret::new("synthetic-service-value".into())) })
-    }
-}
+use sha2::{Digest, Sha256};
 fn policy() -> Policy {
     serde_json::from_value(json!({
         "project":Uuid::new_v4(),"bundle":"fixture-read","bundle_id":Uuid::new_v4(),
@@ -111,6 +104,22 @@ async fn actual_cli_proxy_and_tls() {
         .arg(p.proxy.to_string())
         .arg(endpoint.to_string())
         .arg(&trust.fingerprint);
+    let executable = dir.join("fake-cli");
+    let script = r#"#!/bin/sh
+set -eu
+[ "$1" = secrets ] && [ "$2" = get ] && [ "$3" = EXAMPLE ] || exit 1
+echo refresh >> "$HOME/reads"
+echo synthetic-service-value
+"#;
+    fs::write(&executable, script).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = Login {
+        home: dir.clone(),
+        executable,
+        sha256: format!("{:x}", Sha256::digest(script.as_bytes())),
+        profile: None,
+    };
+    let source = CliSource::new(config, p.source.clone(), p.issuer_uid).unwrap();
     let broker = Arc::new(Broker {
         policy: p,
         client: reqwest::Client::builder()
@@ -118,7 +127,9 @@ async fn actual_cli_proxy_and_tls() {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap(),
-        source: Box::new(Fake),
+        source: Box::new(source),
+        transport: None,
+        scheduling: None,
         trust,
         sessions: Default::default(),
     });
@@ -132,6 +143,8 @@ async fn actual_cli_proxy_and_tls() {
     let status = command.status().await;
     handle.abort();
     let _ = handle.await;
+    let reads = fs::read_to_string(dir.join("reads"));
     fs::remove_dir_all(&dir).unwrap();
     assert!(status.unwrap().success());
+    assert_eq!(reads.unwrap(), "refresh\n");
 }

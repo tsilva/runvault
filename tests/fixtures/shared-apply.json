@@ -1,0 +1,136 @@
+{
+  "plan": {
+    "run_spec": {
+      "run_name": "gradlab-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "repo_id": "none",
+      "repo_data": {
+        "repo_type": "virtual"
+      },
+      "repo_code_hash": null,
+      "repo_dir": null,
+      "file_archives": [],
+      "working_dir": null,
+      "configuration_path": "-",
+      "configuration": {
+        "nodes": 1,
+        "ports": [],
+        "commands": [
+          "python -m gradlab.shared_training_runner"
+        ],
+        "type": "task",
+        "name": "gradlab-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "image": "ghcr.io/fixture/gradlab/gradlab-train@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "user": null,
+        "privileged": false,
+        "entrypoint": null,
+        "working_dir": "/opt/gradlab-source",
+        "home_dir": "/root",
+        "registry_auth": null,
+        "python": null,
+        "nvcc": null,
+        "single_branch": null,
+        "env": {
+          "GRADLAB_ORCHESTRATOR": "dstack",
+          "GRADLAB_SHARED_TRAINING": "{\"cpu_limit\":12,\"members\":[{\"environment\":{\"GRADLAB_TRAINING_TRANSPORT\":\"direct-r2\"},\"manifest_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"manifest_uri\":\"s3://control-private/runs/gradlab-11111111111111111111111111111111/manifest.json\",\"run_id\":\"gradlab-11111111111111111111111111111111\",\"service_environment\":[],\"session_ref\":\"GRADLAB_DIRECT_R2_1111111111111111\"},{\"environment\":{\"GRADLAB_TRAINING_TRANSPORT\":\"direct-r2\"},\"manifest_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"manifest_uri\":\"s3://control-private/runs/gradlab-22222222222222222222222222222222/manifest.json\",\"run_id\":\"gradlab-22222222222222222222222222222222\",\"service_environment\":[],\"session_ref\":\"GRADLAB_DIRECT_R2_2222222222222222\"}],\"policy\":{\"max_concurrent_runs\":2,\"member_disk_mib\":2048,\"member_ram_mib\":8192,\"member_vram_mib\":3072},\"task\":\"gradlab-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"version\":1}",
+          "GRADLAB_SHARED_TRAINING_CAPABILITY_0": "${{ secrets.GRADLAB_DIRECT_R2_1111111111111111 }}",
+          "GRADLAB_SHARED_TRAINING_CAPABILITY_1": "${{ secrets.GRADLAB_DIRECT_R2_2222222222222222 }}",
+          "GRADLAB_ROM_CACHE_READ_ONLY": "1"
+        },
+        "shell": null,
+        "resources": {
+          "cpu": {
+            "min": 12,
+            "max": null
+          },
+          "memory": {
+            "min": 40.0,
+            "max": null
+          },
+          "shm_size": null,
+          "gpu": {
+            "vendor": null,
+            "name": null,
+            "count": {
+              "min": 1,
+              "max": 1
+            },
+            "memory": null,
+            "total_memory": null,
+            "compute_capability": null
+          },
+          "disk": {
+            "size": {
+              "min": 50.0,
+              "max": null
+            }
+          }
+        },
+        "priority": null,
+        "volumes": [
+          {
+            "instance_path": "/var/lib/gradlab/rom-cache",
+            "path": "/rom-cache",
+            "optional": false
+          }
+        ],
+        "docker": null,
+        "repos": [],
+        "files": [],
+        "setup": [],
+        "backends": null,
+        "regions": null,
+        "availability_zones": null,
+        "instance_types": null,
+        "reservation": null,
+        "spot_policy": null,
+        "retry": {
+          "on_events": [
+            "no-capacity"
+          ],
+          "duration": 300
+        },
+        "max_duration": 1200,
+        "stop_duration": 600,
+        "max_price": null,
+        "creation_policy": "reuse",
+        "idle_duration": null,
+        "utilization_policy": null,
+        "startup_order": null,
+        "stop_criteria": null,
+        "schedule": null,
+        "fleets": [
+          "b3"
+        ],
+        "tags": {
+          "gradlab-allocation-id": "gradlab-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "managed-by": "gradlab"
+        }
+      },
+      "profile": {
+        "backends": null,
+        "regions": null,
+        "availability_zones": null,
+        "instance_types": null,
+        "reservation": null,
+        "spot_policy": null,
+        "retry": null,
+        "max_duration": null,
+        "stop_duration": null,
+        "max_price": null,
+        "creation_policy": null,
+        "idle_duration": null,
+        "utilization_policy": null,
+        "startup_order": null,
+        "stop_criteria": null,
+        "schedule": null,
+        "fleets": null,
+        "tags": null,
+        "name": "default",
+        "default": false
+      },
+      "ssh_key_pub": null
+    },
+    "current_resource": null
+  },
+  "force": false
+}

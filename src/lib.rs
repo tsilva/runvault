@@ -1,6 +1,11 @@
+pub mod admission;
 pub mod cli;
+mod local;
+pub mod login;
 pub mod policy;
+pub mod r2;
 pub mod server;
 pub mod sessions;
 pub mod source;
 pub mod tls;
+pub mod transport;

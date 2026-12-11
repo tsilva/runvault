@@ -8,7 +8,7 @@
 
 # Runvault
 
-Runvault is a local Rust proxy for operators who run agents and automation. A trusted launcher requests a short-lived session. The proxy checks each request against a fixed policy and adds the upstream bearer credential only when the request matches.
+Runvault is a local Rust proxy for operators who run agents and automation. A trusted launcher requests a short-lived session. The proxy checks each request against a fixed policy and authenticates matching requests without exposing long-lived service keys.
 
 The first use case is checking a GradLab allocation. A client can ask for the status of a specific dstack run. The proxy rejects a request to stop the run, change the project or add a second operation. It returns only the project, run name and status.
 
@@ -33,7 +33,7 @@ cargo build --release --locked
 
 ## Scope
 
-This is an early implementation of the Agent Vault command and HTTP interfaces used by the first client. Each broker has one issuer, one bundle and one configured route. The supported routes are a dstack allocation status request and exact-path HTTPS JSON reads. Workload requests go through the local broker. The Infisical adapter uses Secret Manager for credential reads and caches the result in memory for up to 30 seconds.
+Runvault supports selected Agent Vault CLI and HTTP operations. It handles dstack allocation status and exact-path HTTPS JSON reads. A separate [GradLab scheduling policy](docs/usage.md#gradlab-shared-scheduling) admits bounded shared workers and issues temporary Cloudflare R2 credentials. Workers and observers can then use R2 directly. The trusted broker reads the parent keys from Infisical Secret Manager and caches them in memory for up to 30 seconds.
 
 Runvault assumes a trusted host. Any process able to use the issuer socket can request the configured grant. Isolate that socket from untrusted workloads. The proxy alone cannot stop a process with unrestricted network access from contacting other services.
 

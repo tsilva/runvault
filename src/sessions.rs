@@ -14,7 +14,7 @@ use uuid::Uuid;
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Mint {
     project_id: Uuid,
-    access_bundle: String,
+    pub(crate) access_bundle: String,
     ttl: String,
     label: Option<String>,
 }
@@ -77,6 +77,13 @@ impl Sessions {
     }
     pub fn lookup(&self, token: &str) -> Option<Uuid> {
         self.0.get(&key(token)).filter(|l| active(l)).map(|l| l.id)
+    }
+    pub fn bundle(&self, token: &str) -> Result<&str> {
+        self.0
+            .get(&key(token))
+            .filter(|l| active(l))
+            .and_then(|l| l.metadata["accessBundle"]["name"].as_str())
+            .ok_or_else(|| anyhow::anyhow!("unknown lease"))
     }
     pub fn revoke(&mut self, id: Uuid) -> Result<Value> {
         let n = self.0.len();

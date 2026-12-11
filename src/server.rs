@@ -27,16 +27,18 @@ use uuid::Uuid;
 pub const API: &str = "/api/v1/agent-vault";
 pub const HOST: &str = "app.infisical.com";
 pub const DOMAIN: &str = "https://app.infisical.com";
-type Reply = Response<Full<Bytes>>;
-type Req = Request<Incoming>;
+pub(crate) type Reply = Response<Full<Bytes>>;
+pub(crate) type Req = Request<Incoming>;
 pub struct Broker {
     pub policy: Policy,
+    pub scheduling: Option<crate::admission::Scheduling>,
     pub source: Box<dyn SecretSource>,
+    pub transport: Option<crate::transport::ManagedSsh>,
     pub client: reqwest::Client,
     pub sessions: Mutex<Sessions>,
     pub trust: Trust,
 }
-fn response(status: u16, body: Value) -> Reply {
+pub(crate) fn response(status: u16, body: Value) -> Reply {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
@@ -44,7 +46,7 @@ fn response(status: u16, body: Value) -> Reply {
         .body(Full::new(Bytes::from(body.to_string())))
         .unwrap()
 }
-fn deny(status: u16) -> Reply {
+pub(crate) fn deny(status: u16) -> Reply {
     response(
         status,
         match status {
@@ -74,7 +76,7 @@ fn known(method: &str, path: &str) -> bool {
             && parts.next().is_none()
     })
 }
-fn header_one(req: &Req, name: header::HeaderName) -> Result<&str> {
+pub(crate) fn header_one(req: &Req, name: header::HeaderName) -> Result<&str> {
     let mut values = req.headers().get_all(name).iter();
     let value = values.next().context("missing header")?.to_str()?;
     ensure!(values.next().is_none());
@@ -103,7 +105,7 @@ fn service(b: &Broker) -> Value {
         "credential":{"addedByProxy":true,"header":"Authorization"} })
 }
 impl Broker {
-    fn auth(&self, token: &str) -> Result<Uuid> {
+    pub(crate) fn auth(&self, token: &str) -> Result<Uuid> {
         self.sessions
             .lock()
             .unwrap()
@@ -126,8 +128,13 @@ impl Broker {
         let method = req.method().as_str();
         let data = match (method, path) {
             ("POST", "/sessions") => {
-                let input = serde_json::from_slice(&body(req).await?)?;
-                self.sessions.lock().unwrap().mint(p, input)?
+                let input: crate::sessions::Mint = serde_json::from_slice(&body(req).await?)?;
+                let policy = if let Some(s) = &self.scheduling {
+                    s.policy(p, &input.access_bundle)?
+                } else {
+                    p
+                };
+                self.sessions.lock().unwrap().mint(policy, input)?
             }
             ("POST", "/session/revoke") => {
                 let token = header_one(&req, header::AUTHORIZATION)?
@@ -150,13 +157,37 @@ impl Broker {
                 json!({"sessions":entries,"totalCount":entries.len()})
             }
             ("GET", "/access-bundles") => {
-                json!({"accessBundles":[{"name":p.bundle,"id":p.bundle_id,"projectId":p.project}],"totalCount":1})
+                let rows = if let Some(s) = &self.scheduling {
+                    s.bundles(p)
+                } else {
+                    vec![json!({"name":p.bundle,"id":p.bundle_id,"projectId":p.project})]
+                };
+                json!({"accessBundles":rows,"totalCount":rows.len()})
             }
-            ("GET", s) if s == format!("/access-bundles/{}", p.bundle_id) => {
-                json!({"accessBundle":{"name":p.bundle,"id":p.bundle_id,"projectId":p.project,"services":[service(self)]}})
-            }
-            ("GET", s) if s == format!("/services/{}", p.service_id) => {
-                json!({"service":service(self)})
+            ("GET", s) if s.starts_with("/access-bundles/") || s.starts_with("/services/") => {
+                let rows = if let Some(s) = &self.scheduling {
+                    s.bundles(p)
+                } else {
+                    vec![json!({"name":p.bundle,"id":p.bundle_id,"projectId":p.project})]
+                };
+                for mut row in rows {
+                    let entries = if let Some(s) = &self.scheduling {
+                        s.catalog(p, row["name"].as_str().context("grant")?)?
+                    } else {
+                        vec![service(self)]
+                    };
+                    if row["id"] == s.strip_prefix("/access-bundles/").unwrap_or("") {
+                        row["services"] = Value::Array(entries);
+                        return Ok(response(200, json!({"accessBundle":row})));
+                    }
+                    if let Some(item) = entries
+                        .into_iter()
+                        .find(|e| e["id"] == s.strip_prefix("/services/").unwrap_or(""))
+                    {
+                        return Ok(response(200, json!({"service":item})));
+                    }
+                }
+                return Ok(deny(404));
             }
             _ => return Ok(deny(if known(method, path) { 501 } else { 404 })),
         };
@@ -165,6 +196,7 @@ impl Broker {
     async fn request(&self, req: Req, token: &str, host: Option<&str>) -> Result<Reply> {
         let id = self.auth(token)?;
         let route = &self.policy.route;
+        let bundle = self.sessions.lock().unwrap().bundle(token)?.to_owned();
         let method = req.method().clone();
         let uri = req.uri();
         let authority = header_one(&req, header::HOST)?;
@@ -184,7 +216,7 @@ impl Broker {
                         let mut reply = response(
                             200,
                             json!({"agentVault":{"proxy":"Runvault"},
-                            "session":{"id":id,"accessBundle":self.policy.bundle},"services":[service(self)]}),
+                            "session":{"id":id,"accessBundle":bundle},"services":if let Some(s)=&self.scheduling {s.catalog(&self.policy,&bundle)?}else{vec![service(self)]}}),
                         );
                         reply
                             .headers_mut()
@@ -210,8 +242,14 @@ impl Broker {
                     }
                 }
             }
+            if let Some(s) = &self.scheduling {
+                return s.https(self, req, token, &bundle, host).await;
+            }
             ensure!(matches!(route, Route::HttpsRead { .. }) && host == route.authority());
         } else {
+            if let Some(s) = &self.scheduling {
+                return s.http(self, req, token, &bundle).await;
+            }
             ensure!(
                 matches!(route, Route::DstackStatus { .. })
                     && uri.to_string() == route.url()
@@ -244,10 +282,19 @@ impl Broker {
         };
         // Check the lease again after waiting for a source refresh.
         ensure!(self.auth(token)? == id);
-        let Ok(result) = upstream.bearer_auth(value.as_str()).send().await else {
-            return Ok(deny(502));
+        let request = upstream.bearer_auth(value.as_str()).build()?;
+        let (status, raw) = if let Some(transport) = &self.transport {
+            let Ok(response) = transport.forward(route, request).await else {
+                eprintln!("event=transport_failed transport=managed_ssh");
+                return Ok(deny(502));
+            };
+            response
+        } else {
+            let Ok(result) = self.client.execute(request).await else {
+                return Ok(deny(502));
+            };
+            (result.status(), limited(result, 4 * 1024 * 1024).await?)
         };
-        let status = result.status();
         eprintln!(
             "event=forward session={id} method={method} status={}",
             status.as_u16()
@@ -259,7 +306,6 @@ impl Broker {
                 status.as_u16()
             }));
         }
-        let raw = limited(result, 4 * 1024 * 1024).await?;
         ensure!(!raw.windows(value.len()).any(|w| w == value.as_bytes()));
         if method == "HEAD" {
             return Ok(response(status.as_u16(), Value::Null));
@@ -312,28 +358,31 @@ impl Broker {
         if req.version() != hyper::Version::HTTP_10 || req.headers().contains_key(header::HOST) {
             ensure!(header_one(&req, header::HOST)? == authority.as_str());
         }
-        let tls = self
-            .trust
-            .acceptors
-            .get(&host)
-            .context("unapproved host")?
-            .clone();
+        let tls = if let Some(s) = &self.scheduling {
+            let bundle = self.sessions.lock().unwrap().bundle(&token)?.to_owned();
+            s.acceptor(self.as_ref(), &bundle, &host)?
+        } else {
+            self.trust.acceptor(&host)?
+        };
         let upgrade = hyper::upgrade::on(&mut req);
         tokio::spawn(async move {
-            let _ = timeout(Duration::from_secs(60), async move {
-                let stream = tls.accept(TokioIo::new(upgrade.await?)).await?;
-                ensure!(stream.get_ref().1.server_name() == Some(host.as_str()));
-                http1::Builder::new()
-                    .serve_connection(
-                        TokioIo::new(stream),
-                        service_fn(|req| {
-                            let future = self.request(req, &token, Some(&host));
-                            finish(future)
-                        }),
-                    )
-                    .await?;
-                Ok::<_, anyhow::Error>(())
-            })
+            let _ = timeout(
+                Duration::from_secs(if self.scheduling.is_some() { 120 } else { 60 }),
+                async move {
+                    let stream = tls.accept(TokioIo::new(upgrade.await?)).await?;
+                    ensure!(stream.get_ref().1.server_name() == Some(host.as_str()));
+                    http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(|req| {
+                                let future = self.request(req, &token, Some(&host));
+                                finish(future)
+                            }),
+                        )
+                        .await?;
+                    Ok::<_, anyhow::Error>(())
+                },
+            )
             .await;
         });
         Ok(Response::new(Full::new(Bytes::new())))
@@ -380,7 +429,7 @@ pub async fn serve(b: Arc<Broker>, socket: &Path) -> Result<()> {
                 let broker=b.clone();
                 tokio::spawn(async move{
                     let _permit=permit;
-                    let _=timeout(Duration::from_secs(40),http1::Builder::new().serve_connection(
+                    let _=timeout(Duration::from_secs(if broker.scheduling.is_some(){120}else{40}),http1::Builder::new().serve_connection(
                         TokioIo::new(io),service_fn(|req|finish(broker.clone().proxy(req)))).with_upgrades()).await;
                 });
             }

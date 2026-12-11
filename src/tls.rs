@@ -16,7 +16,9 @@ use tokio_rustls::{
 pub struct Trust {
     pub pem: String,
     pub fingerprint: String,
-    pub acceptors: HashMap<String, TlsAcceptor>,
+    acceptors: HashMap<String, TlsAcceptor>,
+    signer: Option<zeroize::Zeroizing<String>>,
+    issued: time::OffsetDateTime,
 }
 pub fn fingerprint(pem: &str) -> Result<String> {
     ensure!(pem.matches("-----BEGIN").count() == 1 && !pem.contains("PRIVATE KEY"));
@@ -31,6 +33,33 @@ pub fn fingerprint(pem: &str) -> Result<String> {
     ))
 }
 impl Trust {
+    pub(crate) fn artifact_acceptor(&self, host: &str) -> Result<TlsAcceptor> {
+        let key = self
+            .signer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("CA unavailable"))?;
+        let mut trust = Self::new(vec![host.to_owned()], Some((&self.pem, key)))?;
+        trust
+            .acceptors
+            .remove(host)
+            .ok_or_else(|| anyhow::anyhow!("no TLS"))
+    }
+    pub fn acceptor(&self, host: &str) -> Result<TlsAcceptor> {
+        let tls = self
+            .acceptors
+            .get(host)
+            .ok_or_else(|| anyhow::anyhow!("unknown host"))?;
+        if let Some(key) = &self.signer
+            && time::OffsetDateTime::now_utc() - self.issued > time::Duration::hours(12)
+        {
+            let mut renewed = Self::new(vec![host.to_string()], Some((&self.pem, key)))?;
+            return renewed
+                .acceptors
+                .remove(host)
+                .ok_or_else(|| anyhow::anyhow!("unknown host"));
+        }
+        Ok(tls.clone())
+    }
     pub fn new(hosts: Vec<String>, pair: Option<(&str, &str)>) -> Result<Self> {
         let (key, params) = if let Some((pem, key)) = pair {
             (
@@ -91,6 +120,8 @@ impl Trust {
             fingerprint: fingerprint(&pem)?,
             pem,
             acceptors,
+            signer: pair.map(|(_, key)| zeroize::Zeroizing::new(key.to_owned())),
+            issued: time::OffsetDateTime::now_utc(),
         })
     }
 }
