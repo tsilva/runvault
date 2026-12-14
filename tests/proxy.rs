@@ -119,7 +119,7 @@ echo synthetic-service-value
         sha256: format!("{:x}", Sha256::digest(script.as_bytes())),
         profile: None,
     };
-    let source = CliSource::new(config, p.source.clone(), p.issuer_uid).unwrap();
+    let source = CliSource::new(config, p.source.clone().unwrap(), p.issuer_uid).unwrap();
     let broker = Arc::new(Broker {
         policy: p,
         client: reqwest::Client::builder()
@@ -127,7 +127,7 @@ echo synthetic-service-value
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap(),
-        source: Box::new(source),
+        source: runvault::server::Upstream::Credential(Box::new(source)),
         transport: None,
         scheduling: None,
         trust,
@@ -147,4 +147,70 @@ echo synthetic-service-value
     fs::remove_dir_all(&dir).unwrap();
     assert!(status.unwrap().success());
     assert_eq!(reads.unwrap(), "refresh\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parsefood_reporting_uses_a_private_relay() {
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("rv-{}", &Uuid::new_v4().simple().to_string()[..10]));
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut p = policy();
+    p.issuer_uid = dir.metadata().unwrap().uid();
+    p.proxy.set_port(free_port());
+    p.max_seconds = 600;
+    p.source.as_mut().unwrap().key = "DATABASE_URL".into();
+    p.route = serde_json::from_value(json!({
+        "kind":"parsefood-reporting", "endpoint":"127.0.0.1:63841",
+        "relay_socket":dir.join("relay.sock"), "placeholder":"parsefood_reporting_public_placeholder"
+    })).unwrap();
+    p.validate().unwrap();
+    let socket = dir.join("issuer");
+    let trust = Trust::new(vec!["app.infisical.com".into()], None).unwrap();
+    fs::write(dir.join("ca.pem"), &trust.pem).unwrap();
+    let mut command = tokio::process::Command::new("python3");
+    command.args(["-B", "tests/reporting.py", env!("CARGO_BIN_EXE_runvault")]);
+    command
+        .arg(&dir)
+        .arg(p.project.to_string())
+        .arg(p.proxy.to_string())
+        .arg(&trust.fingerprint);
+    let executable = dir.join("fake-cli");
+    let script = "#!/bin/sh\n[ \"$3\" = DATABASE_URL ] || exit 1\necho synthetic-neon-value\n";
+    fs::write(&executable, script).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let source = CliSource::new(
+        Login {
+            home: dir.clone(),
+            executable,
+            sha256: format!("{:x}", Sha256::digest(script.as_bytes())),
+            profile: None,
+        },
+        p.source.clone().unwrap(),
+        p.issuer_uid,
+    )
+    .unwrap();
+    let broker = Arc::new(Broker {
+        policy: p,
+        client: reqwest::Client::new(),
+        source: runvault::server::Upstream::Credential(Box::new(source)),
+        transport: None,
+        scheduling: None,
+        trust,
+        sessions: Default::default(),
+    });
+    let handle = tokio::spawn(async move { serve(broker, &socket).await });
+    for _ in 0..100 {
+        if dir.join("issuer").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let status = command.status().await;
+    handle.abort();
+    let _ = handle.await;
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(status.unwrap().success());
 }

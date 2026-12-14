@@ -50,7 +50,7 @@ impl Role {
         }
     }
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bucket {
     pub name: String,
@@ -73,7 +73,7 @@ fn hex(s: &str, n: usize) -> bool {
 pub fn run(s: &str) -> bool {
     s.strip_prefix("gradlab-").is_some_and(|s| hex(s, 32))
 }
-fn attempt(s: &str) -> bool {
+pub(crate) fn attempt(s: &str) -> bool {
     s.strip_prefix("attempt-").is_some_and(|s| hex(s, 16))
 }
 pub fn account(s: &str) -> bool {

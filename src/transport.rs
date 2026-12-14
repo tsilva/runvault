@@ -8,11 +8,32 @@ use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use std::{
     os::unix::fs::{FileTypeExt, MetadataExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
-use tokio::{process::Command, time::timeout};
+use tokio::{net::UnixStream, process::Command, time::timeout};
+
+pub(crate) fn private_socket_parent(socket: &Path, uid: u32) -> Result<()> {
+    let dir = socket.parent().context("missing signing socket parent")?;
+    let info = dir.symlink_metadata()?;
+    ensure!(
+        dir.canonicalize()? == dir
+            && info.is_dir()
+            && info.uid() == uid
+            && info.mode() & 0o077 == 0
+    );
+    Ok(())
+}
+
+pub(crate) async fn connect_private_socket(socket: &Path, uid: u32) -> Result<UnixStream> {
+    private_socket_parent(socket, uid)?;
+    let info = socket.symlink_metadata()?;
+    ensure!(info.file_type().is_socket() && info.uid() == uid && info.mode() & 0o077 == 0);
+    let stream = timeout(Duration::from_secs(2), UnixStream::connect(socket)).await??;
+    ensure!(stream.peer_cred()?.uid() == uid);
+    Ok(stream)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,8 +59,9 @@ impl ManagedSsh {
         request: reqwest::Request,
     ) -> Result<(StatusCode, Vec<u8>)> {
         self.validate()?;
-        let (Route::DstackStatus { endpoint, .. } | Route::DstackAdmission { endpoint, .. }) =
-            route
+        let (Route::DstackStatus { endpoint, .. }
+        | Route::DstackAdmission { endpoint, .. }
+        | Route::DstackFollow { endpoint, .. }) = route
         else {
             anyhow::bail!("unsupported transport")
         };

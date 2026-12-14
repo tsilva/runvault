@@ -1,4 +1,4 @@
-use crate::policy::{Policy, duration};
+use crate::{hub_lfs::Grant, policy::{Policy, duration}};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +23,9 @@ struct Lease {
     deadline: Instant,
     expires: OffsetDateTime,
     metadata: Value,
+    mcp_session: Option<String>,
+    hub_grants: HashMap<[u8; 32], Grant>,
+    apify: crate::tubescribe_apify::Grants,
 }
 #[derive(Default)]
 pub struct Sessions(HashMap<[u8; 32], Lease>);
@@ -62,6 +65,9 @@ impl Sessions {
                 deadline: Instant::now() + Duration::from_secs(seconds),
                 expires,
                 metadata: metadata.clone(),
+                mcp_session: None,
+                hub_grants: HashMap::new(),
+                apify: Default::default(),
             },
         );
         metadata["token"] = json!(token);
@@ -75,6 +81,9 @@ impl Sessions {
             .map(|l| &l.metadata)
             .collect()
     }
+    pub(crate) fn contains(&self, id: Uuid) -> bool {
+        self.0.values().any(|lease| lease.id == id && active(lease))
+    }
     pub fn lookup(&self, token: &str) -> Option<Uuid> {
         self.0.get(&key(token)).filter(|l| active(l)).map(|l| l.id)
     }
@@ -84,6 +93,45 @@ impl Sessions {
             .filter(|l| active(l))
             .and_then(|l| l.metadata["accessBundle"]["name"].as_str())
             .ok_or_else(|| anyhow::anyhow!("unknown lease"))
+    }
+    pub(crate) fn mcp_session(&self, token: &str) -> Result<Option<&str>> {
+        let lease = self.0.get(&key(token)).filter(|lease| active(lease));
+        Ok(lease
+            .ok_or_else(|| anyhow::anyhow!("unknown lease"))?
+            .mcp_session.as_deref())
+    }
+    pub(crate) fn bind_mcp_session(&mut self, token: &str, session: &str) -> Result<()> {
+        let lease = self.0.get_mut(&key(token)).filter(|lease| active(lease));
+        let lease = lease.ok_or_else(|| anyhow::anyhow!("unknown lease"))?;
+        ensure!(lease.mcp_session.as_deref().is_none_or(|value| value == session));
+        lease.mcp_session = Some(session.to_owned());
+        Ok(())
+    }
+    pub(crate) fn hub_grant(&self, token: &str, url: &str) -> Result<Option<Grant>> {
+        let lease = self.0.get(&key(token)).filter(|lease| active(lease))
+            .ok_or_else(|| anyhow::anyhow!("unknown lease"))?;
+        Ok(lease.hub_grants.get(&key(url)).cloned())
+    }
+
+    pub(crate) fn apify<T>(&mut self, token: &str, apply: impl FnOnce(&mut crate::tubescribe_apify::Grants) -> Result<T>) -> Result<T> {
+        let lease = self.0.get_mut(&key(token)).filter(|lease| active(lease))
+            .ok_or_else(|| anyhow::anyhow!("unknown lease"))?;
+        apply(&mut lease.apify)
+    }
+
+    pub(crate) fn add_hub_grants(
+        &mut self,
+        token: &str,
+        grants: std::collections::BTreeMap<String, Grant>,
+    ) -> Result<()> {
+        let lease = self.0.get_mut(&key(token)).filter(|lease| active(lease))
+            .ok_or_else(|| anyhow::anyhow!("unknown lease"))?;
+        ensure!(lease.hub_grants.len() + grants.len() <= 4608);
+        ensure!(grants.iter().all(|(url, grant)| {
+            lease.hub_grants.get(&key(url)).is_none_or(|old| old == grant)
+        }));
+        lease.hub_grants.extend(grants.into_iter().map(|(url, grant)| (key(&url), grant)));
+        Ok(())
     }
     pub fn revoke(&mut self, id: Uuid) -> Result<Value> {
         let n = self.0.len();
@@ -117,6 +165,9 @@ mod tests {
                         OffsetDateTime::now_utc()
                     },
                     metadata: Value::Null,
+                    mcp_session: None,
+                    hub_grants: HashMap::new(),
+                    apify: Default::default(),
                 },
             );
             assert_eq!(s.lookup("fixture"), None);

@@ -70,7 +70,7 @@ impl CliSource {
             cache: Mutex::new(None),
         })
     }
-    pub(crate) async fn read_json(&self) -> Result<Zeroizing<Vec<u8>>> {
+    pub(crate) async fn read_record(&self) -> Result<Zeroizing<Vec<u8>>> {
         self.read_bytes(65_536).await
     }
     async fn read_bytes(&self, limit: u64) -> Result<Zeroizing<Vec<u8>>> {

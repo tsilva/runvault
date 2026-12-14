@@ -1,5 +1,5 @@
 use crate::{
-    policy::Policy,
+    policy::{Policy, Route},
     server::{self, API, Broker, DOMAIN},
     source::{Infisical, limited},
     tls::{Trust, fingerprint},
@@ -31,6 +31,10 @@ enum Authentication {
     UniversalAuth {
         client_id: String,
         client_secret: String,
+    },
+    Oidc {
+        identity_id: Uuid,
+        assertion: String,
     },
 }
 struct Args {
@@ -137,6 +141,14 @@ async fn start(a: &Args) -> Result<i32> {
     ensure!(!matches!(
         p.route,
         crate::policy::Route::GoogleSheetsRead { .. }
+            | crate::policy::Route::WatchlistSheets { .. }
+            | crate::policy::Route::GoogleHealthRead { .. }
+            | crate::policy::Route::GoogleAnalyticsRead { .. }
+            | crate::policy::Route::GmailRead { .. }
+            | crate::policy::Route::VercelInventory { .. }
+            | crate::policy::Route::GitHubInventory { .. }
+            | crate::policy::Route::LocalDatabase { clerk: Some(_), .. }
+            | crate::policy::Route::LocalDatabase { storage: Some(_), .. }
     ));
     let socket = Path::new(a.get("--socket")?);
     if let Ok(dir) = a.get("--data-dir") {
@@ -149,8 +161,12 @@ async fn start(a: &Args) -> Result<i32> {
         ensure!(p.proxy.ip().to_string() == host)
     }
     let mut hosts = vec![server::HOST.to_owned()];
-    if let crate::policy::Route::HttpsRead { host, .. } = &p.route {
-        hosts.push(host.clone());
+    match &p.route {
+        crate::policy::Route::HttpsRead { host, .. } => hosts.push(host.clone()),
+        crate::policy::Route::OpenRouterJson { .. } | crate::policy::Route::TubeScribeOpenRouter { .. } => hosts.push(crate::openrouter::HOST.into()),
+        crate::policy::Route::TubeScribeApify { .. } => hosts.push(crate::tubescribe_apify::HOST.into()),
+        crate::policy::Route::Tinker => hosts.push(crate::tinker::HOST.into()),
+        _ => {}
     }
     let key = b.ca_key.map(Zeroizing::new);
     ensure!(b.ca_certificate.is_some() == key.is_some());
@@ -164,18 +180,31 @@ async fn start(a: &Args) -> Result<i32> {
     if let Ok(file) = a.get("--ca-cert") {
         ensure!(trust.fingerprint == fingerprint(&fs::read_to_string(file)?)?)
     }
+    let timeout = match p.route {
+        Route::TubeScribeOpenRouter { .. } => crate::tubescribe_openrouter::TIMEOUT,
+        Route::TubeScribeApify { .. } => 20,
+        _ => 12,
+    };
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(12))
-        .build()?;
+        .timeout(Duration::from_secs(timeout));
+    let client = if matches!(
+        p.route,
+        Route::LocalDatabase { .. } | Route::Tinker
+            | Route::TubeScribeOpenRouter { .. } | Route::TubeScribeApify { .. }
+    ) {
+        client.retry(reqwest::retry::never())
+    } else {
+        client
+    }.build()?;
     let source = match b.authentication {
         Authentication::AccessToken {
             access_token,
             valid_seconds,
         } => Infisical::new(
             client.clone(),
-            p.source.clone(),
+            p.reference()?.clone(),
             Zeroizing::new(access_token),
             valid_seconds,
         )?,
@@ -184,15 +213,20 @@ async fn start(a: &Args) -> Result<i32> {
             client_secret,
         } => Infisical::machine(
             client.clone(),
-            p.source.clone(),
+            p.reference()?.clone(),
             client_id,
             Zeroizing::new(client_secret),
         )?,
+        Authentication::Oidc { identity_id, assertion } => {
+            let assertion = Zeroizing::new(assertion);
+            ensure!(matches!(p.route, Route::TubeScribeOpenRouter { .. } | Route::TubeScribeApify { .. }));
+            Infisical::oidc(client.clone(), p.reference()?.clone(), identity_id, assertion)?
+        }
     };
     let broker = Arc::new(Broker {
         policy: p,
         client,
-        source: Box::new(source),
+        source: crate::server::Upstream::Credential(Box::new(source)),
         transport: None,
         scheduling: None,
         sessions: Default::default(),

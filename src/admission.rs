@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Limited};
 use hyper::{Method, Response, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,6 +22,8 @@ use uuid::Uuid;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub dedicated: bool,
     pub account_id: String,
     pub mlflow_sha256: BTreeMap<String, String>,
     pub buckets: BTreeMap<Role, r2::Bucket>,
@@ -33,6 +35,8 @@ pub struct Config {
     pub observer_id: Uuid,
 }
 pub struct Scheduling {
+    dedicated: bool,
+    follow_only: bool,
     issuer: Policy,
     observer: Policy,
     repo: String,
@@ -86,8 +90,12 @@ fn allowed_github(host: &str, path: &str, method: &Method, repo: &str) -> bool {
 impl Scheduling {
     pub fn new(p: &Policy, login: &Login, c: Config) -> Result<Self> {
         ensure!(
-            matches!(p.route, Route::DstackAdmission { .. }) && p.source.key == "DSTACK_B3_TOKEN"
+            matches!(
+                p.route,
+                Route::DstackAdmission { .. } | Route::DstackFollow { .. }
+            ) && p.reference()?.key == "DSTACK_B3_TOKEN"
         );
+        ensure!(!c.dedicated || matches!(p.route, Route::DstackAdmission { .. }));
         ensure!(r2::account(&c.account_id) && c.buckets.len() == 3 && word(&c.fleet));
         ensure!(c.repository.split('/').count() == 2 && c.repository.split('/').all(word));
         ensure!(
@@ -111,7 +119,13 @@ impl Scheduling {
             && hash.bytes().all(|b| b.is_ascii_hexdigit())));
         let mut stores = Vec::new();
         for (role, bucket) in c.buckets {
-            stores.push(Store::new(role, bucket, login, p.issuer_uid, &p.source)?);
+            stores.push(Store::new(
+                role,
+                bucket,
+                login,
+                p.issuer_uid,
+                p.reference()?,
+            )?);
         }
         let ids = stores
             .iter()
@@ -119,6 +133,8 @@ impl Scheduling {
             .collect::<std::collections::HashSet<_>>();
         ensure!(ids.len() == 3);
         Ok(Self {
+            dedicated: c.dedicated,
+            follow_only: matches!(p.route, Route::DstackFollow { .. }),
             issuer: make(c.issuer_bundle, c.issuer_id),
             observer: make(c.observer_bundle, c.observer_id),
             account: c.account_id,
@@ -130,14 +146,24 @@ impl Scheduling {
         })
     }
     pub fn policy<'a>(&'a self, p: &'a Policy, name: &str) -> Result<&'a Policy> {
-        [p, &self.issuer, &self.observer]
+        self.policies(p)
             .into_iter()
+            .flatten()
             .find(|q| q.bundle == name)
             .context("unknown grant")
     }
+    fn policies<'a>(&'a self, p: &'a Policy) -> [Option<&'a Policy>; 3] {
+        // The follow broker exposes its primary read lease through its own socket.
+        [
+            Some(p),
+            (!self.follow_only).then_some(&self.issuer),
+            (!self.follow_only).then_some(&self.observer),
+        ]
+    }
     pub fn bundles(&self, p: &Policy) -> Vec<Value> {
-        [p, &self.issuer, &self.observer]
-            .iter()
+        self.policies(p)
+            .into_iter()
+            .flatten()
             .map(|q| json!({"name":q.bundle,"id":q.bundle_id,"projectId":p.project}))
             .collect()
     }
@@ -157,14 +183,25 @@ impl Scheduling {
                 "observerOnly":bundle==self.observer.bundle}),
             ]);
         }
+        let paths = if self.follow_only {
+            vec![p.route.path()]
+        } else {
+            vec![p.route.path(), "/api/runs/list".to_owned()]
+        };
+        let storage_methods: &[&str] = if self.follow_only {
+            &["HEAD", "GET"]
+        } else {
+            &["HEAD", "GET", "PUT", "DELETE"]
+        };
         let mut entries = vec![
             json!({"id":p.service_id,"name":p.service,"type":"http","status":"ready",
-            "hosts":[p.route.authority()],"allowedMethods":["POST"],"allowedPathPrefixes":[p.route.path(),"/api/runs/list"],
+            "hosts":[p.route.authority()],"allowedMethods":["POST"],"allowedPathPrefixes":paths,
             "customHeaders":[],"credential":{"addedByProxy":true,"header":"Authorization"}}),
         ];
         for s in &self.stores {
             entries.push(json!({"name":s.bucket.name,"type":"http","status":"ready",
-            "hosts":[format!("127.0.0.1:{}",s.role.port())],"allowedMethods":["HEAD","GET","PUT","DELETE"],
+            "hosts":[format!("127.0.0.1:{}",s.role.port())],
+            "allowedMethods":storage_methods,
             "allowedPathPrefixes":[format!("/{}",s.bucket.name)],"customHeaders":[],
             "credential":{"addedByProxy":true,"header":"Authorization"}}));
         }
@@ -175,6 +212,7 @@ impl Scheduling {
         if host == HOST {
             return b.trust.acceptor(host);
         }
+        ensure!(!self.follow_only);
         if bundle == b.policy.bundle {
             if artifact(host) {
                 return b.trust.artifact_acceptor(host);
@@ -193,6 +231,7 @@ impl Scheduling {
         bundle: &str,
         host: &str,
     ) -> Result<Reply> {
+        ensure!(!self.follow_only);
         let id = b.auth(token)?;
         if bundle == b.policy.bundle {
             ensure!(allowed_github(
@@ -242,7 +281,7 @@ impl Scheduling {
                 return Ok(Response::builder()
                     .status(status)
                     .header(header::LOCATION, value)
-                    .body(Full::default())?);
+                    .body(crate::server::full(Bytes::new()))?);
             }
             return relay_response(result, false).await;
         }
@@ -306,6 +345,7 @@ impl Scheduling {
             .context("unapproved storage")?;
         let id = b.auth(token)?;
         let method = req.method().clone();
+        ensure!(!self.follow_only || matches!(method, Method::GET | Method::HEAD));
         let path = uri.path().to_owned();
         let query = uri.query().unwrap_or("").to_owned();
         let upstream = format!("{}.r2.cloudflarestorage.com", self.account);
@@ -349,11 +389,13 @@ impl Scheduling {
     async fn dstack(&self, b: &Broker, req: Req, token: &str) -> Result<Reply> {
         let id = b.auth(token)?;
         let route = &b.policy.route;
-        let Route::DstackAdmission { project, .. } = route else {
+        let (Route::DstackAdmission { project, .. } | Route::DstackFollow { project, .. }) = route
+        else {
             bail!("wrong mode")
         };
         let path = req.uri().path().to_owned();
         ensure!(req.method() == Method::POST && req.uri().query().is_none() && clean_path(&path));
+        ensure!(!self.follow_only || path == route.path());
         ensure!(
             header_one(&req, header::AUTHORIZATION)? == "Bearer gradlab_dstack_vault_placeholder"
         );
@@ -395,7 +437,14 @@ impl Scheduling {
                     })
                 });
         if !pinned_metadata
-            && !allowed_dstack(operation, &payload, project, &self.fleet, &self.repo)
+            && !allowed_dstack(
+                operation,
+                &payload,
+                project,
+                &self.fleet,
+                &self.repo,
+                self.dedicated,
+            )
         {
             eprintln!("event=dstack_scope_denied");
             return Ok(deny(403));
@@ -541,7 +590,97 @@ fn valid_members(config: &Value) -> bool {
     true
 }
 
-fn allowed_dstack(op: &str, data: &Value, project: &str, fleet: &str, repo: &str) -> bool {
+fn valid_dedicated(config: &Value) -> bool {
+    use sha2::{Digest, Sha256};
+
+    let Some(env) = config["env"].as_object() else {
+        return false;
+    };
+    let Some(run) = env
+        .get("GRADLAB_DIRECT_R2_RUN_ID")
+        .and_then(Value::as_str)
+        .filter(|s| r2::run(s))
+    else {
+        return false;
+    };
+    let Some(attempt) = env
+        .get("GRADLAB_DIRECT_R2_ATTEMPT_ID")
+        .and_then(Value::as_str)
+        .filter(|s| r2::attempt(s))
+    else {
+        return false;
+    };
+    let reference = format!("GRADLAB_DIRECT_R2_{}", attempt[8..].to_ascii_uppercase());
+    let initial = config["name"] == run;
+    let prefix = format!("s3://control-private/runs/{run}");
+    let uri = if initial {
+        format!("{prefix}/manifest.json")
+    } else {
+        let hash = format!(
+            "{:x}",
+            Sha256::digest(format!("dstack-attempt-v1:{run}:{attempt}"))
+        );
+        if config["name"] != format!("gradlab-{}", &hash[..32]) {
+            return false;
+        }
+        format!("{prefix}/attempts/{attempt}/manifest.json")
+    };
+    let required = [
+        ("GRADLAB_TRAINING_TRANSPORT", json!("direct-r2")),
+        ("GRADLAB_ORCHESTRATOR", json!("dstack")),
+        ("GRADLAB_RUN_MANIFEST_URI", json!(uri)),
+        (
+            "GRADLAB_DIRECT_R2_CAPABILITY",
+            json!(format!("${{{{ secrets.{reference} }}}}")),
+        ),
+        ("GRADLAB_CONTROL_R2_URI", json!("s3://control-private")),
+        ("GRADLAB_EVAL_R2_URI", json!("s3://eval-private")),
+        ("GRADLAB_MODELS_R2_URI", json!("s3://models-public")),
+    ];
+    config["tags"]["gradlab-run-id"] == run
+        && config["commands"]
+            == json!([
+                r#"python -m gradlab.run_supervisor --manifest-uri "$GRADLAB_RUN_MANIFEST_URI""#
+            ])
+        && config["retry"] == json!({"on_events":["no-capacity"],"duration":300})
+        && config["resources"]["gpu"]["count"] == json!({"min":1,"max":1})
+        && config["max_duration"]
+            .as_u64()
+            .is_some_and(|s| (1..85800).contains(&s))
+        && required
+            .iter()
+            .all(|(name, value)| env.get(*name) == Some(value))
+        && env.iter().all(|(name, value)| match name.as_str() {
+            "GRADLAB_DIRECT_R2_RUN_ID" | "GRADLAB_DIRECT_R2_ATTEMPT_ID" => true,
+            "GRADLAB_CONTROL_R2_REGION" | "GRADLAB_EVAL_R2_REGION" | "GRADLAB_MODELS_R2_REGION" => {
+                value.as_str().is_some_and(word)
+            }
+            "GRADLAB_MODELS_R2_PUBLIC_BASE_URL" => value.as_str().is_some_and(|v| {
+                !v.contains("${{")
+                    && url::Url::parse(v).is_ok_and(|url| {
+                        url.scheme() == "https"
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                            && url.query().is_none()
+                            && url.fragment().is_none()
+                    })
+            }),
+            "GRADLAB_ROM_CACHE_READ_ONLY" => value == "1",
+            name if mlflow_name(name) => value == &json!(format!("${{{{ secrets.{name} }}}}")),
+            name => required
+                .iter()
+                .any(|(required_name, _)| *required_name == name),
+        })
+}
+
+fn allowed_dstack(
+    op: &str,
+    data: &Value,
+    project: &str,
+    fleet: &str,
+    repo: &str,
+    dedicated: bool,
+) -> bool {
     match op {
         "runs/list" => data["project_name"] == project,
         "runs/get_plan" => {
@@ -582,8 +721,13 @@ fn allowed_dstack(op: &str, data: &Value, project: &str, fleet: &str, repo: &str
             let tracked = format!("ghcr.io/{repo}/gradlab-train@sha256:");
             config["name"].as_str().is_some_and(r2::run)
                 && config["tags"]["managed-by"] == "gradlab"
-                && config["tags"]["gradlab-allocation-id"] == config["name"]
-                && config["commands"] == json!(["python -m gradlab.shared_training_runner"])
+                && (if dedicated {
+                    valid_dedicated(config)
+                } else {
+                    config["tags"]["gradlab-allocation-id"] == config["name"]
+                        && config["commands"] == json!(["python -m gradlab.shared_training_runner"])
+                        && valid_members(config)
+                })
                 && config["image"]
                     .as_str()
                     .and_then(|v| v.strip_prefix(&tracked))
@@ -616,7 +760,6 @@ fn allowed_dstack(op: &str, data: &Value, project: &str, fleet: &str, repo: &str
                     || config["volumes"] == json!([])
                     || config["volumes"]
                         == json!([{"instance_path":"/var/lib/gradlab/rom-cache","path":"/rom-cache","optional":false}]))
-                && valid_members(config)
                 && data["plan"]["current_resource"].is_null()
                 && data["force"] != true
         }
@@ -647,7 +790,7 @@ async fn relay_response(result: reqwest::Response, head: bool) -> Result<Reply> 
                 status.as_u16()
             })
             .header("content-type", "application/xml")
-            .body(Full::new(body))?);
+            .body(crate::server::full(body))?);
     }
     let mut reply = Response::builder().status(status);
     for (name, value) in result.headers() {
@@ -672,7 +815,7 @@ async fn relay_response(result: reqwest::Response, head: bool) -> Result<Reply> 
     } else {
         Bytes::from(limited(result, 256 * 1024 * 1024).await?)
     };
-    Ok(reply.body(Full::new(data))?)
+    Ok(reply.body(crate::server::full(data))?)
 }
 
 #[cfg(test)]
@@ -683,7 +826,7 @@ mod tests {
     const APPLY: &str = include_str!("../tests/fixtures/shared-apply.json");
 
     fn accepts(plan: &Value) -> bool {
-        allowed_dstack("runs/apply", plan, "main", "b3", "fixture/gradlab")
+        allowed_dstack("runs/apply", plan, "main", "b3", "fixture/gradlab", false)
     }
 
     #[test]
@@ -712,22 +855,87 @@ mod tests {
             &plan,
             "main",
             "b3",
-            "other/repo"
+            "other/repo",
+            false
         ));
         assert!(!allowed_dstack(
             "runs/list",
             &json!({"project_name":"other"}),
             "main",
             "b3",
-            "fixture/gradlab"
+            "fixture/gradlab",
+            false
         ));
         assert!(!allowed_dstack(
             "runs/stop",
             &plan,
             "main",
             "b3",
-            "fixture/gradlab"
+            "fixture/gradlab",
+            false
         ));
+    }
+
+    #[test]
+    fn dedicated_apply_binds_attempt_and_requires_its_own_policy() {
+        let run = "gradlab-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let attempt = "attempt-1234567890abcdef";
+        let mut plan: Value = serde_json::from_str(APPLY).unwrap();
+        let config = &mut plan["plan"]["run_spec"]["configuration"];
+        config["tags"] = json!({"managed-by":"gradlab","gradlab-run-id":run});
+        config["commands"] = json!([
+            r#"python -m gradlab.run_supervisor --manifest-uri "$GRADLAB_RUN_MANIFEST_URI""#
+        ]);
+        config["env"] = json!({
+            "GRADLAB_ORCHESTRATOR": "dstack",
+            "GRADLAB_TRAINING_TRANSPORT": "direct-r2",
+            "GRADLAB_DIRECT_R2_RUN_ID": run,
+            "GRADLAB_DIRECT_R2_ATTEMPT_ID": attempt,
+            "GRADLAB_DIRECT_R2_CAPABILITY": "${{ secrets.GRADLAB_DIRECT_R2_1234567890ABCDEF }}",
+            "GRADLAB_RUN_MANIFEST_URI": format!("s3://control-private/runs/{run}/manifest.json"),
+            "GRADLAB_CONTROL_R2_URI": "s3://control-private",
+            "GRADLAB_EVAL_R2_URI": "s3://eval-private",
+            "GRADLAB_MODELS_R2_URI": "s3://models-public",
+        });
+        let dedicated = |plan: &Value| {
+            allowed_dstack("runs/apply", plan, "main", "b3", "fixture/gradlab", true)
+        };
+        assert!(dedicated(&plan));
+        assert!(!accepts(&plan));
+        assert!(!dedicated(&serde_json::from_str(APPLY).unwrap()));
+        for (key, bad) in [
+            (
+                "GRADLAB_DIRECT_R2_CAPABILITY",
+                json!("${{ secrets.DSTACK_TOKEN }}"),
+            ),
+            ("GRADLAB_DIRECT_R2_RUN_ID", json!(null)),
+            (
+                "GRADLAB_RUN_MANIFEST_URI",
+                json!("s3://control-private/runs/other/manifest.json"),
+            ),
+            ("HTTP_PROXY", json!("http://example.test")),
+        ] {
+            let mut changed = plan.clone();
+            changed["plan"]["run_spec"]["configuration"]["env"][key] = bad;
+            assert!(!dedicated(&changed), "{key}");
+        }
+        let spec = &mut plan["plan"]["run_spec"];
+        let mut digest = "gradlab-".to_owned();
+        use sha2::{Digest, Sha256};
+        digest.push_str(
+            &format!(
+                "{:x}",
+                Sha256::digest(format!("dstack-attempt-v1:{run}:{attempt}"))
+            )[..32],
+        );
+        spec["run_name"] = json!(&digest);
+        let config = &mut spec["configuration"];
+        config["name"] = json!(&digest);
+        assert!(!dedicated(&plan));
+        plan["plan"]["run_spec"]["configuration"]["env"]["GRADLAB_RUN_MANIFEST_URI"] = json!(
+            format!("s3://control-private/runs/{run}/attempts/{attempt}/manifest.json")
+        );
+        assert!(dedicated(&plan));
     }
 
     #[test]
@@ -753,6 +961,7 @@ mod tests {
                 "main",
                 "b3",
                 "fixture/gradlab",
+                false,
             )
         };
         assert!(deletion(json!(["GRADLAB_DIRECT_R2_1111111111111111"])));

@@ -1,15 +1,92 @@
 use crate::policy::Reference;
 use anyhow::{Result, ensure};
-use serde::Deserialize;
+use bytes::Bytes;
+use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
+use hyper::body::{Body, Frame};
+use serde::{Deserialize, Serialize};
 use std::{
     future::Future,
+    io,
     pin::Pin,
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 use zeroize::Zeroizing;
 
 pub type Secret = Zeroizing<String>;
+
+struct CheckedBody(mpsc::Receiver<io::Result<Frame<Bytes>>>);
+
+impl Body for CheckedBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        self.0.poll_recv(context)
+    }
+}
+
+pub(crate) fn checked_stream(
+    mut upstream: reqwest::Response,
+    key: Secret,
+) -> UnsyncBoxBody<Bytes, io::Error> {
+    let (send, receive) = mpsc::channel(1);
+    tokio::spawn(async move {
+        let needle = key.as_str().as_bytes();
+        if needle.is_empty() {
+            let _ = send
+                .send(Err(io::Error::other("Missing transfer credential")))
+                .await;
+            return;
+        }
+        // Hold back any possible credential match that crosses a chunk boundary.
+        let overlap = needle.len() - 1;
+        let mut pending = Vec::new();
+        loop {
+            let chunk = tokio::select! {
+                _ = send.closed() => return,
+                chunk = upstream.chunk() => chunk,
+            };
+            match chunk {
+                Ok(Some(chunk)) => {
+                    pending.extend_from_slice(&chunk);
+                    if pending.windows(needle.len()).any(|sample| sample == needle) {
+                        let _ = send
+                            .send(Err(io::Error::other("Upstream response rejected")))
+                            .await;
+                        return;
+                    }
+                    let length = pending.len().saturating_sub(overlap);
+                    if length > 0 {
+                        let frame = Frame::data(Bytes::copy_from_slice(&pending[..length]));
+                        if send.send(Ok(frame)).await.is_err() {
+                            return;
+                        }
+                        pending.drain(..length);
+                    }
+                }
+                Ok(None) => {
+                    if !pending.is_empty() {
+                        let _ = send.send(Ok(Frame::data(Bytes::from(pending)))).await;
+                    }
+                    return;
+                }
+                Err(_) => {
+                    let _ = send
+                        .send(Err(io::Error::other("Upstream transfer failed")))
+                        .await;
+                    return;
+                }
+            }
+        }
+    });
+    CheckedBody(receive).boxed_unsync()
+}
+
 type Resolution<'a> = Pin<Box<dyn Future<Output = Result<Secret>> + Send + 'a>>;
 pub trait SecretSource: Send + Sync {
     // The operator binds a single reference at startup. Callers cannot select a key.
@@ -27,9 +104,18 @@ pub struct Infisical {
 enum Auth {
     Access(Secret, Instant),
     Machine {
-        id: String,
-        secret: Secret,
+        credentials: MachineAuth,
         session: Mutex<Option<(Secret, Instant)>>,
+    },
+}
+enum MachineAuth {
+    Universal {
+        client_id: String,
+        client_secret: Secret,
+    },
+    Oidc {
+        identity_id: uuid::Uuid,
+        assertion: Secret,
     },
 }
 #[derive(Deserialize)]
@@ -37,6 +123,13 @@ enum Auth {
 struct Login {
     access_token: String,
     expires_in: u64,
+    token_type: Option<String>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OidcLogin<'a> {
+    identity_id: uuid::Uuid,
+    jwt: &'a str,
 }
 impl Infisical {
     pub fn machine(
@@ -46,18 +139,59 @@ impl Infisical {
         secret: Secret,
     ) -> Result<Self> {
         ensure!(!id.is_empty() && !secret.is_empty());
-        Ok(Self {
+        Ok(Self::with_machine(
+            client,
+            reference,
+            MachineAuth::Universal {
+                client_id: id,
+                client_secret: secret,
+            },
+        ))
+    }
+
+    pub(crate) fn oidc(
+        client: reqwest::Client,
+        reference: Reference,
+        identity_id: uuid::Uuid,
+        assertion: Secret,
+    ) -> Result<Self> {
+        ensure!(
+            !identity_id.is_nil()
+                && assertion.len() <= 16_384
+                && assertion.split('.').count() == 3
+                && assertion.split('.').all(|segment| {
+                    !segment.is_empty()
+                        && segment
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                })
+        );
+        Ok(Self::with_machine(
+            client,
+            reference,
+            MachineAuth::Oidc {
+                identity_id,
+                assertion,
+            },
+        ))
+    }
+
+    fn with_machine(
+        client: reqwest::Client,
+        reference: Reference,
+        credentials: MachineAuth,
+    ) -> Self {
+        Self {
             client,
             reference,
             auth: Auth::Machine {
-                id,
-                secret,
+                credentials,
                 session: Mutex::new(None),
             },
             cache: Mutex::new(None),
             #[cfg(test)]
             origin: crate::server::DOMAIN.to_owned(),
-        })
+        }
     }
     fn origin(&self) -> &str {
         #[cfg(test)]
@@ -76,8 +210,7 @@ impl Infisical {
                 Ok((token.clone(), *until))
             }
             Auth::Machine {
-                id,
-                secret,
+                credentials,
                 session,
             } => {
                 let mut slot = session.lock().await;
@@ -88,22 +221,38 @@ impl Infisical {
                 }
                 *slot = None;
                 let start = Instant::now();
-                let response = self
-                    .client
-                    .post(format!(
-                        "{}/api/v1/auth/universal-auth/login",
-                        self.origin()
-                    ))
-                    .json(
-                        &[("clientId", id.as_str()), ("clientSecret", secret.as_str())]
-                            .into_iter()
-                            .collect::<std::collections::BTreeMap<_, _>>(),
-                    )
-                    .send()
-                    .await?;
+                let request = match credentials {
+                    MachineAuth::Universal {
+                        client_id,
+                        client_secret,
+                    } => self
+                        .client
+                        .post(format!(
+                            "{}/api/v1/auth/universal-auth/login",
+                            self.origin()
+                        ))
+                        .json(&std::collections::BTreeMap::from([
+                            ("clientId", client_id.as_str()),
+                            ("clientSecret", client_secret.as_str()),
+                        ])),
+                    MachineAuth::Oidc {
+                        identity_id,
+                        assertion,
+                    } => self
+                        .client
+                        .post(format!("{}/api/v1/auth/oidc-auth/login", self.origin()))
+                        .json(&OidcLogin {
+                            identity_id: *identity_id,
+                            jwt: assertion.as_str(),
+                        }),
+                };
+                let response = request.timeout(Duration::from_secs(12)).send().await?;
                 ensure!(response.status().is_success());
                 let raw = Zeroizing::new(limited(response, 65536).await?);
                 let login: Login = serde_json::from_slice(&raw)?;
+                if matches!(credentials, MachineAuth::Oidc { .. }) {
+                    ensure!(login.token_type.as_deref() == Some("Bearer"));
+                }
                 let token = Zeroizing::new(login.access_token);
                 let end = start + Duration::from_secs(login.expires_in.min(3600).saturating_sub(5));
                 ensure!(end > Instant::now() && !token.is_empty());
@@ -170,6 +319,7 @@ impl SecretSource for Infisical {
                     ("expandSecretReferences", "false"),
                     ("viewSecretValue", "true"),
                 ])
+                .timeout(Duration::from_secs(12))
                 .send()
                 .await?;
             ensure!(response.status() == 200);
@@ -220,6 +370,73 @@ mod tests {
         },
     };
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn workload_oidc_reads_only_the_registered_secret() {
+        let project = Uuid::new_v4();
+        let identity_id = Uuid::new_v4();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (io, _) = listener.accept().await.unwrap();
+            http1::Builder::new().serve_connection(TokioIo::new(io),
+                service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                    async move {
+                        let (parts, body) = request.into_parts();
+                        let reply = match parts.uri.path() {
+                            "/api/v1/auth/oidc-auth/login" => {
+                                assert_eq!(parts.method, "POST");
+                                assert_eq!(parts.headers["content-type"], "application/json");
+                                assert!(!parts.headers.contains_key("authorization"));
+                                let raw=body.collect().await.unwrap().to_bytes();
+                                let login: Value = serde_json::from_slice(&raw).unwrap();
+                                assert_eq!(login,json!({"identityId":identity_id,"jwt":"fixture.header.signature"}));
+                                json!({"accessToken":"scoped-fixture-token","expiresIn":300,"tokenType":"Bearer"})
+                            }
+                            "/api/v4/secrets/APIFY_TOKEN" => {
+                                assert_eq!(parts.method, "GET");
+                                assert_eq!(parts.headers["authorization"], "Bearer scoped-fixture-token");
+                                assert_eq!(parts.uri.query().unwrap(),format!("projectId={project}&environment=prod&secretPath=%2Fapify&type=shared&includeImports=false&expandSecretReferences=false&viewSecretValue=true"));
+                                json!({"secret":{"secretKey":"APIFY_TOKEN","secretValue":"fixture-provider-token",
+                                    "type":"shared","secretPath":"/apify","environment":"prod"}})
+                            }
+                            _ => panic!("unexpected credential lookup"),
+                        };
+                        Ok::<_, Infallible>(Response::new(Full::new(bytes::Bytes::from(reply.to_string()))))
+                    }
+                })).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let reference = Reference {
+            project,
+            environment: "prod".into(),
+            folder: "/apify".into(),
+            key: "APIFY_TOKEN".into(),
+        };
+        assert!(
+            Infisical::oidc(
+                client.clone(),
+                reference.clone(),
+                identity_id,
+                Secret::new("invalid".into())
+            )
+            .is_err()
+        );
+        let mut provider = Infisical::oidc(
+            client,
+            reference,
+            identity_id,
+            Secret::new("fixture.header.signature".into()),
+        )
+        .unwrap();
+        provider.origin = format!("http://{addr}");
+        assert_eq!(
+            provider.resolve().await.unwrap().as_str(),
+            "fixture-provider-token"
+        );
+        drop(provider);
+        task.await.unwrap();
+    }
 
     #[tokio::test]
     async fn secret_manager_login_scope_cache_and_fail_closed() {
