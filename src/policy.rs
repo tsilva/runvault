@@ -602,12 +602,22 @@ impl Policy {
             Route::TubeScribeOpenRouter { placeholder } => {
                 let source = self.reference()?;
                 ensure!(placeholder == "tubescribe_openrouter_proxy_placeholder" && self.max_seconds <= 900);
-                ensure!(source.key == "OPENROUTER_API_KEY" && source.environment == "prod" && source.folder == "/openrouter");
+                ensure!(
+                    source.project == uuid::uuid!("1f9874ad-12bc-44a6-b0aa-59027a494b70")
+                        && source.key == "OPENROUTER_API_KEY"
+                        && source.environment == "prod"
+                        && source.folder == "/openrouter"
+                );
             }
             Route::TubeScribeApify { placeholder } => {
                 let source = self.reference()?;
                 ensure!(placeholder == "tubescribe_apify_proxy_placeholder" && self.max_seconds <= 900);
-                ensure!(source.key == "APIFY_TOKEN" && source.environment == "prod" && source.folder == "/apify");
+                ensure!(
+                    source.project == uuid::uuid!("1f9874ad-12bc-44a6-b0aa-59027a494b70")
+                        && source.key == "APIFY_TOKEN"
+                        && source.environment == "prod"
+                        && source.folder == "/apify"
+                );
             }
             Route::NeonMigrationAudit { host, database, auditor, placeholder, query_sha256 } => {
                 crate::neon_audit::validate(host, database, auditor, query_sha256)?;

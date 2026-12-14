@@ -183,6 +183,12 @@ synthetic service. The hosted cutover preserves existing admitted jobs.
 
 ## TubeScribe hosted workload authentication
 
+TubeScribe Production includes Runvault in the web and Workflow functions.
+The approved delivery workflow supplies the OpenRouter and Apify keys as
+sensitive runtime variables from TubeScribe's Infisical project. The launcher
+passes one provider key over standard input as a `provisioned` credential.
+That bootstrap is limited to the two fixed TubeScribe policies.
+
 The portable broker accepts the `oidc` authentication kind for the two
 TubeScribe routes. The trusted launcher supplies the pinned route policy,
 `identity_id`, and the workload `assertion` over standard input. Runvault
@@ -686,7 +692,7 @@ runvault agent-vault proxy --socket /private/issuer/control.sock
 | JSON field | Meaning |
 | --- | --- |
 | `policy` | Complete reviewed policy object |
-| `authentication` | Either `kind: universal-auth` with `client_id` and `client_secret`, or `kind: access-token` with `access_token` and remaining `valid_seconds` from 1 through 3600 |
+| `authentication` | `kind: universal-auth` with `client_id` and `client_secret`, or `kind: access-token` with `access_token` and remaining `valid_seconds` from 1 through 3600. The TubeScribe routes use [hosted workload authentication](#tubescribe-hosted-workload-authentication). |
 | `ca_certificate`, `ca_key` | Optional matching PEM strings from protected storage. Omit both for ephemeral test trust |
 
 Grant the machine identity read access to the intended shared key alone. The [Universal Auth login](https://infisical.com/docs/api-reference/endpoints/universal-auth/login) exchanges its credentials for a temporary token. The [single-secret read](https://infisical.com/docs/api-reference/endpoints/secrets/read) disables imports and expansion. The adapter checks the returned name, path, environment and type. API calls use the fixed HTTPS origin `https://app.infisical.com` with system proxy discovery and redirects disabled. There is no Cloud Agent Vault request in this path.

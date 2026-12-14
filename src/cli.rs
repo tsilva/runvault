@@ -1,7 +1,7 @@
 use crate::{
     policy::{Policy, Route},
     server::{self, API, Broker, DOMAIN},
-    source::{Infisical, limited},
+    source::{Infisical, Provisioned, SecretSource, limited},
     tls::{Trust, fingerprint},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -27,6 +27,9 @@ enum Authentication {
     AccessToken {
         access_token: String,
         valid_seconds: u64,
+    },
+    Provisioned {
+        credential: String,
     },
     UniversalAuth {
         client_id: String,
@@ -180,6 +183,10 @@ async fn start(a: &Args) -> Result<i32> {
     if let Ok(file) = a.get("--ca-cert") {
         ensure!(trust.fingerprint == fingerprint(&fs::read_to_string(file)?)?)
     }
+    let provider_route = matches!(
+        p.route,
+        Route::TubeScribeOpenRouter { .. } | Route::TubeScribeApify { .. }
+    );
     let timeout = match p.route {
         Route::TubeScribeOpenRouter { .. } => crate::tubescribe_openrouter::TIMEOUT,
         Route::TubeScribeApify { .. } => 20,
@@ -198,35 +205,56 @@ async fn start(a: &Args) -> Result<i32> {
     } else {
         client
     }.build()?;
-    let source = match b.authentication {
+    let source: Box<dyn SecretSource> = match b.authentication {
+        Authentication::Provisioned { credential } => {
+            let credential = Zeroizing::new(credential);
+            ensure!(
+                provider_route,
+                "provisioned credentials require a fixed TubeScribe route"
+            );
+            Box::new(Provisioned::new(credential)?)
+        }
         Authentication::AccessToken {
             access_token,
             valid_seconds,
-        } => Infisical::new(
-            client.clone(),
-            p.reference()?.clone(),
-            Zeroizing::new(access_token),
-            valid_seconds,
-        )?,
+        } => {
+            let access_token = Zeroizing::new(access_token);
+            ensure!(!provider_route);
+            Box::new(Infisical::new(
+                client.clone(),
+                p.reference()?.clone(),
+                access_token,
+                valid_seconds,
+            )?)
+        }
         Authentication::UniversalAuth {
             client_id,
             client_secret,
-        } => Infisical::machine(
-            client.clone(),
-            p.reference()?.clone(),
-            client_id,
-            Zeroizing::new(client_secret),
-        )?,
+        } => {
+            let client_secret = Zeroizing::new(client_secret);
+            ensure!(!provider_route);
+            Box::new(Infisical::machine(
+                client.clone(),
+                p.reference()?.clone(),
+                client_id,
+                client_secret,
+            )?)
+        }
         Authentication::Oidc { identity_id, assertion } => {
             let assertion = Zeroizing::new(assertion);
-            ensure!(matches!(p.route, Route::TubeScribeOpenRouter { .. } | Route::TubeScribeApify { .. }));
-            Infisical::oidc(client.clone(), p.reference()?.clone(), identity_id, assertion)?
+            ensure!(provider_route);
+            Box::new(Infisical::oidc(
+                client.clone(),
+                p.reference()?.clone(),
+                identity_id,
+                assertion,
+            )?)
         }
     };
     let broker = Arc::new(Broker {
         policy: p,
         client,
-        source: crate::server::Upstream::Credential(Box::new(source)),
+        source: crate::server::Upstream::Credential(source),
         transport: None,
         scheduling: None,
         sessions: Default::default(),
