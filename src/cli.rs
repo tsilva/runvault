@@ -1,7 +1,7 @@
 use crate::{
-    policy::Policy,
+    policy::{Policy, Route},
     server::{self, API, Broker, DOMAIN},
-    source::{Infisical, limited},
+    source::{Infisical, Provisioned, SecretSource, limited},
     tls::{Trust, fingerprint},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -27,6 +27,9 @@ enum Authentication {
     AccessToken {
         access_token: String,
         valid_seconds: u64,
+    },
+    Provisioned {
+        credential: String,
     },
     UniversalAuth {
         client_id: String,
@@ -131,8 +134,12 @@ async fn start(a: &Args) -> Result<i32> {
         ensure!(p.proxy.ip().to_string() == host)
     }
     let mut hosts = vec![server::HOST.to_owned()];
-    if let crate::policy::Route::HttpsRead { host, .. } = &p.route {
-        hosts.push(host.clone());
+    match &p.route {
+        Route::HttpsRead { host, .. } => hosts.push(host.clone()),
+        Route::TubeScribeOpenRouter { .. } | Route::TubeScribeApify { .. } => {
+            hosts.push(p.route.authority());
+        }
+        _ => {}
     }
     let key = b.ca_key.map(Zeroizing::new);
     ensure!(b.ca_certificate.is_some() == key.is_some());
@@ -146,35 +153,63 @@ async fn start(a: &Args) -> Result<i32> {
     if let Ok(file) = a.get("--ca-cert") {
         ensure!(trust.fingerprint == fingerprint(&fs::read_to_string(file)?)?)
     }
-    let client = reqwest::Client::builder()
+    let provider_route = matches!(
+        p.route,
+        Route::TubeScribeOpenRouter { .. } | Route::TubeScribeApify { .. }
+    );
+    let upstream_seconds = match p.route {
+        Route::TubeScribeOpenRouter { .. } => crate::tubescribe_openrouter::TIMEOUT,
+        Route::TubeScribeApify { .. } => 20,
+        _ => 12,
+    };
+    let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(12))
-        .build()?;
-    let source = match b.authentication {
+        .timeout(Duration::from_secs(upstream_seconds));
+    if provider_route {
+        builder = builder.retry(reqwest::retry::never());
+    }
+    let client = builder.build()?;
+    let source: Box<dyn SecretSource> = match b.authentication {
+        Authentication::Provisioned { credential } => {
+            let credential = Zeroizing::new(credential);
+            ensure!(
+                provider_route,
+                "provisioned credentials require a fixed TubeScribe route"
+            );
+            Box::new(Provisioned::new(credential)?)
+        }
         Authentication::AccessToken {
             access_token,
             valid_seconds,
-        } => Infisical::new(
-            client.clone(),
-            p.source.clone(),
-            Zeroizing::new(access_token),
-            valid_seconds,
-        )?,
+        } => {
+            let access_token = Zeroizing::new(access_token);
+            ensure!(!provider_route);
+            Box::new(Infisical::new(
+                client.clone(),
+                p.source.clone(),
+                access_token,
+                valid_seconds,
+            )?)
+        }
         Authentication::UniversalAuth {
             client_id,
             client_secret,
-        } => Infisical::machine(
-            client.clone(),
-            p.source.clone(),
-            client_id,
-            Zeroizing::new(client_secret),
-        )?,
+        } => {
+            let client_secret = Zeroizing::new(client_secret);
+            ensure!(!provider_route);
+            Box::new(Infisical::machine(
+                client.clone(),
+                p.source.clone(),
+                client_id,
+                client_secret,
+            )?)
+        }
     };
     let broker = Arc::new(Broker {
         policy: p,
         client,
-        source: Box::new(source),
+        source,
         sessions: Default::default(),
         trust,
     });

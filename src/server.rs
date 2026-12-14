@@ -27,8 +27,8 @@ use uuid::Uuid;
 pub const API: &str = "/api/v1/agent-vault";
 pub const HOST: &str = "app.infisical.com";
 pub const DOMAIN: &str = "https://app.infisical.com";
-type Reply = Response<Full<Bytes>>;
-type Req = Request<Incoming>;
+pub(crate) type Reply = Response<Full<Bytes>>;
+pub(crate) type Req = Request<Incoming>;
 pub struct Broker {
     pub policy: Policy,
     pub source: Box<dyn SecretSource>,
@@ -36,7 +36,7 @@ pub struct Broker {
     pub sessions: Mutex<Sessions>,
     pub trust: Trust,
 }
-fn response(status: u16, body: Value) -> Reply {
+pub(crate) fn response(status: u16, body: Value) -> Reply {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
@@ -44,7 +44,7 @@ fn response(status: u16, body: Value) -> Reply {
         .body(Full::new(Bytes::from(body.to_string())))
         .unwrap()
 }
-fn deny(status: u16) -> Reply {
+pub(crate) fn deny(status: u16) -> Reply {
     response(
         status,
         match status {
@@ -74,7 +74,7 @@ fn known(method: &str, path: &str) -> bool {
             && parts.next().is_none()
     })
 }
-fn header_one(req: &Req, name: header::HeaderName) -> Result<&str> {
+pub(crate) fn header_one(req: &Req, name: header::HeaderName) -> Result<&str> {
     let mut values = req.headers().get_all(name).iter();
     let value = values.next().context("missing header")?.to_str()?;
     ensure!(values.next().is_none());
@@ -88,7 +88,7 @@ fn proxy_token(req: &Req) -> Result<String> {
         .context("auth")?
         .to_owned())
 }
-async fn body(req: Req) -> Result<Bytes> {
+pub(crate) async fn body(req: Req) -> Result<Bytes> {
     Limited::new(req.into_body(), 8192)
         .collect()
         .await
@@ -97,13 +97,20 @@ async fn body(req: Req) -> Result<Bytes> {
 }
 fn service(b: &Broker) -> Value {
     let p = &b.policy;
+    let paths = match p.route {
+        Route::TubeScribeOpenRouter { .. } => crate::tubescribe_openrouter::PATHS
+            .map(str::to_owned)
+            .into(),
+        Route::TubeScribeApify { .. } => crate::tubescribe_apify::PATHS.map(str::to_owned).into(),
+        _ => vec![p.route.path()],
+    };
     json!({"id":p.service_id,"name":p.service,"type":"http","status":"ready",
         "hosts":[p.route.authority()],"hostPattern":p.route.authority(),"allowedMethods":p.route.methods(),
-        "allowedPathPrefixes":[p.route.path()],"customHeaders":[],
+        "allowedPathPrefixes":paths,"customHeaders":[],
         "credential":{"addedByProxy":true,"header":"Authorization"} })
 }
 impl Broker {
-    fn auth(&self, token: &str) -> Result<Uuid> {
+    pub(crate) fn auth(&self, token: &str) -> Result<Uuid> {
         self.sessions
             .lock()
             .unwrap()
@@ -209,6 +216,12 @@ impl Broker {
                         }));
                     }
                 }
+            }
+            if matches!(route, Route::TubeScribeOpenRouter { .. }) {
+                return crate::tubescribe_openrouter::forward(self, req, token, id, host).await;
+            }
+            if matches!(route, Route::TubeScribeApify { .. }) {
+                return crate::tubescribe_apify::forward(self, req, token, id, host).await;
             }
             ensure!(matches!(route, Route::HttpsRead { .. }) && host == route.authority());
         } else {
@@ -319,8 +332,12 @@ impl Broker {
             .context("unapproved host")?
             .clone();
         let upgrade = hyper::upgrade::on(&mut req);
+        let tunnel_seconds = match self.policy.route {
+            Route::TubeScribeOpenRouter { .. } => crate::tubescribe_openrouter::TIMEOUT + 10,
+            _ => 60,
+        };
         tokio::spawn(async move {
-            let _ = timeout(Duration::from_secs(60), async move {
+            let _ = timeout(Duration::from_secs(tunnel_seconds), async move {
                 let stream = tls.accept(TokioIo::new(upgrade.await?)).await?;
                 ensure!(stream.get_ref().1.server_name() == Some(host.as_str()));
                 http1::Builder::new()

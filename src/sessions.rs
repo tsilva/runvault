@@ -23,6 +23,7 @@ struct Lease {
     deadline: Instant,
     expires: OffsetDateTime,
     metadata: Value,
+    apify: crate::tubescribe_apify::Grants,
 }
 #[derive(Default)]
 pub struct Sessions(HashMap<[u8; 32], Lease>);
@@ -62,6 +63,7 @@ impl Sessions {
                 deadline: Instant::now() + Duration::from_secs(seconds),
                 expires,
                 metadata: metadata.clone(),
+                apify: Default::default(),
             },
         );
         metadata["token"] = json!(token);
@@ -77,6 +79,18 @@ impl Sessions {
     }
     pub fn lookup(&self, token: &str) -> Option<Uuid> {
         self.0.get(&key(token)).filter(|l| active(l)).map(|l| l.id)
+    }
+    pub(crate) fn apify<T>(
+        &mut self,
+        token: &str,
+        apply: impl FnOnce(&mut crate::tubescribe_apify::Grants) -> Result<T>,
+    ) -> Result<T> {
+        let lease = self
+            .0
+            .get_mut(&key(token))
+            .filter(|lease| active(lease))
+            .ok_or_else(|| anyhow::anyhow!("unknown lease"))?;
+        apply(&mut lease.apify)
     }
     pub fn revoke(&mut self, id: Uuid) -> Result<Value> {
         let n = self.0.len();
@@ -110,6 +124,7 @@ mod tests {
                         OffsetDateTime::now_utc()
                     },
                     metadata: Value::Null,
+                    apify: Default::default(),
                 },
             );
             assert_eq!(s.lookup("fixture"), None);

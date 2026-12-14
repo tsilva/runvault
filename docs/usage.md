@@ -50,3 +50,18 @@ The [compatibility inventory](../compatibility.json) records the upstream baseli
 * The dstack policy accepts only a single `run_name` in the GradLab identifier format. It grants status reads across matching allocations in that project. It does not bind the session to one admitted allocation. HTTPS read policies use `{"kind":"https-read","host":"api.example.org","path":"/v1/status"}` and allow only GET and HEAD with no query string. Use trusted JSON endpoints that do not echo authorization data.
 * Known unsupported management operations, including credential publication by PATCH, return HTTP 501 with `not implemented`. Unsupported commands and flags use the same message on stderr and exit 1. Unknown API paths return 404 on the API surface. Wrong-session and wrong-route requests are denied.
 * Remote workers, SSH, arbitrary tunnels, signing, write grants, OAuth renewal, CLI login profiles, additional secret stores and multi-bundle deployments are outside this pilot. Runvault has no automatic fallback to another credential source.
+
+## TubeScribe Production provider routes
+
+TubeScribe bundles Runvault in the Production web and Workflow functions.
+Its approved delivery workflow installs the OpenRouter and Apify keys as
+sensitive runtime variables sourced from the owning Infisical project.
+The launcher passes the selected key to the portable broker over standard
+input as a `provisioned` credential. This bootstrap accepts only the fixed
+TubeScribe policy for that provider. The provider client receives its
+placeholder, a loopback proxy lease, and the public CA.
+
+The OpenRouter route supports the reviewed speech models, non-streaming
+chat and key metadata. The Apify route supports the pinned media actor
+and constrains returned run and storage access to the scoped lease.
+Provider probes read key and actor metadata without starting work.

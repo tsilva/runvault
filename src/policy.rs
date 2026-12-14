@@ -37,6 +37,14 @@ pub enum Route {
         host: String,
         path: String,
     },
+    #[serde(rename = "tubescribe-openrouter")]
+    TubeScribeOpenRouter {
+        placeholder: String,
+    },
+    #[serde(rename = "tubescribe-apify")]
+    TubeScribeApify {
+        placeholder: String,
+    },
 }
 
 pub fn word(s: &str) -> bool {
@@ -102,7 +110,41 @@ impl Policy {
                         .is_some_and(|s| s.split('/').all(word))
                 );
             }
+            Route::TubeScribeOpenRouter { placeholder } => {
+                self.tubescribe_source(
+                    "/openrouter",
+                    "OPENROUTER_API_KEY",
+                    placeholder,
+                    "tubescribe_openrouter_proxy_placeholder",
+                )?;
+            }
+            Route::TubeScribeApify { placeholder } => {
+                self.tubescribe_source(
+                    "/apify",
+                    "APIFY_TOKEN",
+                    placeholder,
+                    "tubescribe_apify_proxy_placeholder",
+                )?;
+            }
         }
+        Ok(())
+    }
+
+    fn tubescribe_source(
+        &self,
+        folder: &str,
+        key: &str,
+        placeholder: &str,
+        expected: &str,
+    ) -> Result<()> {
+        ensure!(
+            self.source.project == uuid::uuid!("1f9874ad-12bc-44a6-b0aa-59027a494b70")
+                && self.source.environment == "prod"
+                && self.source.folder == folder
+                && self.source.key == key
+                && placeholder == expected
+                && self.max_seconds <= 900
+        );
         Ok(())
     }
 }
@@ -111,24 +153,31 @@ impl Route {
         match self {
             Self::DstackStatus { endpoint, .. } => endpoint.to_string(),
             Self::HttpsRead { host, .. } => host.clone(),
+            Self::TubeScribeOpenRouter { .. } => crate::tubescribe_openrouter::HOST.into(),
+            Self::TubeScribeApify { .. } => crate::tubescribe_apify::HOST.into(),
         }
     }
     pub fn path(&self) -> String {
         match self {
             Self::DstackStatus { project, .. } => format!("/api/project/{project}/runs/get"),
             Self::HttpsRead { path, .. } => path.clone(),
+            Self::TubeScribeOpenRouter { .. } => crate::tubescribe_openrouter::KEY.into(),
+            Self::TubeScribeApify { .. } => crate::tubescribe_apify::PATHS[0].into(),
         }
     }
     pub fn methods(&self) -> &'static [&'static str] {
         match self {
             Self::DstackStatus { .. } => &["POST"],
             Self::HttpsRead { .. } => &["GET", "HEAD"],
+            Self::TubeScribeOpenRouter { .. } | Self::TubeScribeApify { .. } => &["GET", "POST"],
         }
     }
     pub fn url(&self) -> String {
         let scheme = match self {
             Self::DstackStatus { .. } => "http",
-            Self::HttpsRead { .. } => "https",
+            Self::HttpsRead { .. }
+            | Self::TubeScribeOpenRouter { .. }
+            | Self::TubeScribeApify { .. } => "https",
         };
         format!("{scheme}://{}{}", self.authority(), self.path())
     }
@@ -147,6 +196,9 @@ impl Route {
                             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 }));
                 Ok(Some(q.run_name))
+            }
+            Self::TubeScribeOpenRouter { .. } | Self::TubeScribeApify { .. } => {
+                anyhow::bail!("requires provider-specific validation")
             }
             Self::HttpsRead { .. } => {
                 ensure!(body.is_empty());

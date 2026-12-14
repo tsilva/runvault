@@ -15,6 +15,23 @@ pub trait SecretSource: Send + Sync {
     // The operator binds a single reference at startup. Callers cannot select a key.
     fn resolve(&self) -> Resolution<'_>;
 }
+pub(crate) struct Provisioned(Secret);
+
+impl Provisioned {
+    pub(crate) fn new(value: Secret) -> Result<Self> {
+        ensure!(
+            (8..=2048).contains(&value.len()) && value.bytes().all(|byte| matches!(byte, 33..=126))
+        );
+        Ok(Self(value))
+    }
+}
+
+impl SecretSource for Provisioned {
+    fn resolve(&self) -> Resolution<'_> {
+        Box::pin(async { Ok(self.0.clone()) })
+    }
+}
+
 pub struct Infisical {
     client: reqwest::Client,
     reference: Reference,
