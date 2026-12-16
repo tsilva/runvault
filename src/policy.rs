@@ -73,6 +73,8 @@ pub enum Route {
         placeholder: String,
     },
     HuggingFaceRead {
+        #[serde(default)]
+        pinned_downloads: bool,
         owner: String,
         token_name: String,
         placeholder: String,
@@ -403,7 +405,7 @@ impl Policy {
                 ensure!(word(owner) && word(placeholder) && placeholder.ends_with("_placeholder")
                     && self.reference()?.key == "HF_TOKEN" && self.max_seconds <= 1800);
             }
-            Route::HuggingFaceRead { owner, token_name, placeholder }
+            Route::HuggingFaceRead { owner, token_name, placeholder, .. }
             | Route::HuggingFaceWrite { owner, token_name, placeholder } => {
                 ensure!(word(owner) && word(token_name) && word(placeholder)
                     && placeholder.ends_with("_placeholder") && self.reference()?.key == "HF_TOKEN");

@@ -1,4 +1,4 @@
-//! Same-origin repository access with the existing personal Hugging Face grants.
+//! Repository access and optionally brokered, revision-pinned Hub downloads.
 use crate::{
     hub::{HOST, IDENTITY},
     policy::Route,
@@ -47,6 +47,57 @@ fn checked_destination(destination: &str) -> Result<url::Url> {
             && url.password().is_none()
             && url.fragment().is_none()
             && url.as_str() == destination,
+    );
+    Ok(url)
+}
+
+fn hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn pinned_request(url: &url::Url, owner: &str) -> bool {
+    let parts: Vec<_> = url.path().split('/').skip(1).collect();
+    if !parts.iter().all(|s| {
+        !s.is_empty()
+            && s.len() <= 255
+            && !matches!(*s, "." | "..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    }) {
+        return false;
+    }
+    match parts.as_slice() {
+        ["api", "models" | "datasets", user, _, "revision", rev] => {
+            *user == owner && hex(rev, 40) && url.query() == Some("blobs=true")
+        }
+        [user, _, "raw" | "resolve", rev, _, ..]
+        | ["datasets", user, _, "raw" | "resolve", rev, _, ..] => {
+            *user == owner && hex(rev, 40) && url.query().is_none()
+        }
+        _ => url.path() == IDENTITY && url.query().is_none(),
+    }
+}
+
+// Only a Hub-issued redirect is eligible. The workload never receives a signed URL.
+fn storage_url(location: &str) -> Result<url::Url> {
+    let url = url::Url::parse(location)?;
+    let fields = url.path().split('/').collect::<Vec<_>>();
+    ensure!(
+        location.len() <= 16384
+            && url.as_str() == location
+            && url.scheme() == "https"
+            && url.host_str() == Some("us.aws.cdn.hf.co")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && url.fragment().is_none()
+            && matches!(fields.as_slice(),
+            ["", "xet-bridge-us", repo, object] if hex(repo,24) && hex(object,64))
+            && ["Signature", "Key-Pair-Id", "Policy"]
+                .iter()
+                .all(|key| url.query_pairs().any(|(k, v)| k == *key && !v.is_empty()))
     );
     Ok(url)
 }
@@ -100,6 +151,7 @@ pub(crate) async fn forward(
             owner,
             token_name,
             placeholder,
+            ..
         } => (owner, token_name, placeholder, false),
         Route::HuggingFaceWrite {
             owner,
@@ -120,6 +172,20 @@ pub(crate) async fn forward(
     );
     let path = req.uri().path_and_query().context("missing Hub target")?;
     let target = checked_destination(&format!("https://{HOST}{path}"))?;
+    let pinned = matches!(
+        route,
+        Route::HuggingFaceRead {
+            pinned_downloads: true,
+            ..
+        }
+    );
+    if pinned {
+        ensure!(
+            method == Method::GET
+                && pinned_request(&target, owner)
+                && !req.headers().contains_key(header::RANGE)
+        );
+    }
     let key = match broker.source.resolve().await {
         Ok(key) => key,
         Err(_) => {
@@ -181,6 +247,45 @@ pub(crate) async fn forward(
     let Ok(result) = outbound.send().await else {
         return Ok(deny(502));
     };
+    let result = if pinned && result.status().is_redirection() {
+        ensure!(matches!(result.status().as_u16(), 302 | 307));
+        let rev = target
+            .path()
+            .split_once("/resolve/")
+            .context("not a file")?
+            .1
+            .split('/')
+            .next()
+            .context("missing revision")?;
+        let get = |name| {
+            result
+                .headers()
+                .get(name)
+                .context("missing download header")?
+                .to_str()
+                .context("invalid download header")
+        };
+        ensure!(get("x-repo-commit")? == rev && hex(get("x-linked-etag")?.trim_matches('"'), 64));
+        let size = get("x-linked-size")?.parse::<u64>()?;
+        let location = get("location")?;
+        ensure!(!contains_key(location.as_bytes(), &key));
+        let signed = storage_url(location)?;
+        ensure!(broker.auth(token)? == session);
+        // Construct a clean request. No Hub headers, ambient auth or further redirects.
+        let Ok(blob) = broker
+            .client
+            .get(signed)
+            .header(header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+        else {
+            return Ok(deny(502));
+        };
+        ensure!(blob.status() == StatusCode::OK && blob.content_length() == Some(size));
+        blob
+    } else {
+        result
+    };
     let status = result.status();
     eprintln!(
         "event=hugging_face_access write={write} status={}",
@@ -233,6 +338,9 @@ pub(crate) async fn forward(
             .all(|encoding| encoding == "identity")
     );
     for name in RESPONSE_HEADERS {
+        if pinned && !matches!(*name, "content-length" | "content-type") {
+            continue;
+        }
         if let Some(value) = result.headers().get(*name) {
             ensure!(!contains_key(value.as_bytes(), &key));
             response = response.header(*name, value);

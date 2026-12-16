@@ -186,6 +186,7 @@ mod mac {
         let youtube_replay = matches!(policy.route, Route::YouTubeReplay { .. });
         let hub_write = matches!(policy.route, Route::HuggingFaceWrite { .. });
         let hub_publication = matches!(policy.route, Route::GradlabHub { publication: Some(_), .. });
+        let hub_download = matches!(policy.route, Route::HuggingFaceRead { pinned_downloads: true, .. });
         let hub_lfs = matches!(&policy.route, Route::GradlabHub { publication: Some(plan), .. } if plan.has_lfs());
         let hub = hub_write || matches!(policy.route,
             Route::GradlabHub { .. } | Route::HuggingFaceIdentity { .. } | Route::HuggingFaceRead { .. });
@@ -230,6 +231,7 @@ mod mac {
             || personal_wandb
             || hub_write
             || hub_publication
+            || hub_download
             || openrouter_gateway
             || tubescribe_openrouter
             || tubescribe_apify
@@ -244,7 +246,7 @@ mod mac {
             builder
         };
         let client = builder
-            .timeout(Duration::from_secs(if hub_lfs {
+            .timeout(Duration::from_secs(if hub_lfs || hub_download {
                 policy.max_seconds
             } else if gmail_obsidian {
                 410

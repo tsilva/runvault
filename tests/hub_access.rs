@@ -25,6 +25,7 @@ use std::{
 use tokio::{io::AsyncWriteExt, net::TcpListener};
 use uuid::Uuid;
 
+const STORAGE: &str = "us.aws.cdn.hf.co";
 const HOST: &str = "huggingface.co";
 const SOURCE_TOKEN: &str = "hf_synthetic_repository_token";
 const REVISION: &str = "0123456789012345678901234567890123456789";
@@ -46,7 +47,30 @@ async fn provider(request: Request<Incoming>, write_identity: bool) -> Response<
     );
     let response = Response::builder();
     let path = request.uri().path().to_owned();
+    let digest = format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(FILE.as_bytes())
+    );
     let (response, body) = match path.as_str() {
+        p if p == format!("/api/datasets/fixture/demo/revision/{REVISION}") => (
+            response, json!({"id":"fixture/demo","sha":REVISION,"siblings":[
+                {"rfilename":"archive.tar.zst","size":FILE.len(),"lfs":{"sha256":digest,"size":FILE.len()}}
+            ]}).to_string()),
+        p if p == format!("/datasets/fixture/demo/resolve/{REVISION}/untrusted") => (
+            response.status(302).header("x-repo-commit",REVISION).header("x-linked-size",FILE.len())
+                .header("x-linked-etag",digest)
+                .header(header::LOCATION, format!("https://{STORAGE}.invalid/xet-bridge-us/{}/{}?Signature=fake&Key-Pair-Id=fixture&Policy=signed","1".repeat(24),"2".repeat(64))),
+            String::new()),
+        p if p == format!("/datasets/fixture/demo/resolve/{REVISION}/wrong-revision") => (
+            response.status(302).header("x-repo-commit","f".repeat(40)).header("x-linked-size",FILE.len())
+                .header("x-linked-etag",digest)
+                .header(header::LOCATION, format!("https://{STORAGE}/xet-bridge-us/{}/{}?Signature=fake&Key-Pair-Id=fixture&Policy=signed","1".repeat(24),"2".repeat(64))),
+            String::new()),
+        p if p == format!("/datasets/fixture/demo/resolve/{REVISION}/archive.tar.zst") => (
+            response.status(302).header("x-repo-commit",REVISION).header("x-linked-size",FILE.len())
+                .header("x-linked-etag",digest)
+                .header(header::LOCATION, format!("https://{STORAGE}/xet-bridge-us/{}/{}?Signature=fake&Key-Pair-Id=fixture&Policy=signed","1".repeat(24),"2".repeat(64))),
+            String::new()),
         "/api/whoami-v2" => (response.header(header::CONTENT_TYPE, "application/json"), json!({
             "name":"fixture","auth":{"accessToken":{"displayName":"fixture-token","role":"fineGrained",
             "fineGrained":{"global":[],"scoped":[{"entity":{"name":"fixture","type":"user"},
@@ -104,15 +128,20 @@ async fn provider(request: Request<Incoming>, write_identity: bool) -> Response<
 
 #[tokio::test]
 async fn reads_only_from_hugging_face_and_keeps_the_source_token_private() -> Result<()> {
-    verify(false).await
+    verify(false, false).await
 }
 
 #[tokio::test]
 async fn writes_to_hugging_face_with_the_exact_existing_permissions() -> Result<()> {
-    verify(true).await
+    verify(true, false).await
 }
 
-async fn verify(write: bool) -> Result<()> {
+#[tokio::test]
+async fn pinned_download_never_sends_hub_auth_to_storage() -> Result<()> {
+    verify(false, true).await
+}
+
+async fn verify(write: bool, pinned: bool) -> Result<()> {
     let mode = if write { "write" } else { "read" };
     let marker = format!("huggingface_{mode}_proxy_placeholder");
     let dir = std::env::temp_dir().canonicalize()?.join(format!(
@@ -127,7 +156,29 @@ async fn verify(write: bool) -> Result<()> {
         }
     }
     let _scratch = Scratch(dir.clone());
-    let upstream_tls = Trust::new(vec![HOST.into()], None)?;
+    let upstream_tls = Trust::new(vec![HOST.into(), STORAGE.into()], None)?;
+    let storage_tls = upstream_tls.acceptor(STORAGE)?;
+    let storage_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let storage_addr = storage_listener.local_addr()?;
+    let storage = tokio::spawn(async move {
+        while let Ok((conn, _)) = storage_listener.accept().await {
+            let stream = storage_tls.accept(conn).await.unwrap();
+            let _ = http1::Builder::new()
+                .serve_connection(
+                    TokioIo::new(stream),
+                    service_fn(|r: Request<Incoming>| async move {
+                        assert_eq!(r.method(), Method::GET);
+                        assert!(!r.headers().contains_key(header::AUTHORIZATION));
+                        assert!(!r.headers().contains_key(header::COOKIE));
+                        assert!(r.uri().query().unwrap().contains("Signature=fake"));
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                            FILE.as_bytes(),
+                        ))))
+                    }),
+                )
+                .await;
+        }
+    });
     let acceptor = upstream_tls.acceptor(HOST)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let provider_addr = listener.local_addr()?;
@@ -158,12 +209,18 @@ async fn verify(write: bool) -> Result<()> {
     let address = port.local_addr()?;
     drop(port);
     let project = Uuid::new_v4();
-    let policy: Policy = serde_json::from_value(json!({
+    let mut policy: Policy = serde_json::from_value(json!({
         "project":project,"bundle":"hub-read-fixture","bundle_id":Uuid::new_v4(),"service_id":Uuid::new_v4(),
         "service":"fixture","issuer_uid":unsafe{libc::geteuid()},"proxy":address,"max_seconds":28800,
         "source":{"project":project,"environment":"dev","folder":"/","key":"HF_TOKEN"},
         "route":{"kind":format!("hugging-face-{mode}"),"owner":"fixture","token_name":"fixture-token","placeholder":marker}
     }))?;
+    if let runvault::policy::Route::HuggingFaceRead {
+        pinned_downloads, ..
+    } = &mut policy.route
+    {
+        *pinned_downloads = pinned;
+    }
     policy.validate()?;
     let trust = Trust::new(vec![HOST.into()], None)?;
     let ca = dir.join("ca.pem");
@@ -179,6 +236,7 @@ async fn verify(write: bool) -> Result<()> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .resolve(HOST, provider_addr)
+        .resolve(STORAGE, storage_addr)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(8))
         .add_root_certificate(reqwest::Certificate::from_pem(upstream_tls.pem.as_bytes())?)
@@ -216,6 +274,94 @@ async fn verify(write: bool) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     ensure!(issuer.exists());
+    if pinned {
+        let path =
+            format!("https://{HOST}/datasets/fixture/demo/resolve/{REVISION}/archive.tar.zst");
+        let blob = downstream.get(&path).bearer_auth(&marker).send().await?;
+        assert_eq!(blob.status(), 200);
+        assert!(blob.headers().get(header::LOCATION).is_none());
+        assert_eq!(blob.text().await?, FILE);
+        for bad in [
+            path.replace("archive.tar.zst", "untrusted"),
+            path.replace("archive.tar.zst", "wrong-revision"),
+            path.replace(REVISION, "main"),
+            path.replace("fixture", "other"),
+            format!("{path}?other=1"),
+        ] {
+            assert_eq!(
+                downstream
+                    .get(bad)
+                    .bearer_auth(&marker)
+                    .send()
+                    .await?
+                    .status(),
+                403
+            );
+        }
+        assert_eq!(
+            downstream
+                .post(&path)
+                .bearer_auth(&marker)
+                .send()
+                .await?
+                .status(),
+            403
+        );
+        if let Some(script) = std::env::var_os("RUNVAULT_HF_DOWNLOAD_CLIENT") {
+            let mut child = tokio::process::Command::new("python3")
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    r#"
+import os,runpy,sys
+os.environ["HTTPS_PROXY"]="http://x-agent-vault:"+sys.stdin.readline().strip()+"@"+sys.argv[1]
+sys.argv=sys.argv[2:]
+runpy.run_path(sys.argv[0],run_name="__main__")
+"#,
+                ])
+                .arg(address.to_string())
+                .arg(script)
+                .args([
+                    "download",
+                    "fixture/demo",
+                    "archive.tar.zst",
+                    "--repo-type",
+                    "dataset",
+                    "--revision",
+                    REVISION,
+                ])
+                .current_dir(&dir)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin")
+                .env("HF_DOWNLOAD_OWNER", "fixture")
+                .env("HF_TOKEN", &marker)
+                .env("SSL_CERT_FILE", &ca)
+                .stdin(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(format!("{bearer}\n").as_bytes())
+                .await?;
+            ensure!(
+                tokio::time::timeout(Duration::from_secs(20), child.wait())
+                    .await??
+                    .success()
+            );
+            let name = format!(
+                "{:x}",
+                <sha2::Sha256 as sha2::Digest>::digest(FILE.as_bytes())
+            );
+            assert_eq!(std::fs::read_to_string(dir.join(name))?, FILE);
+        }
+        server.abort();
+        upstream.abort();
+        storage.abort();
+        return Ok(());
+    }
     let range = downstream
         .get(format!(
             "https://{HOST}/fixture/demo/resolve/{REVISION}/config.json"
@@ -307,6 +453,7 @@ if mode == 'write':
         .send()
         .await?;
     assert_eq!(response.status(), 403);
+    storage.abort();
     server.abort();
     upstream.abort();
     Ok(())

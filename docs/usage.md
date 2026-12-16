@@ -547,6 +547,17 @@ supports ranged file reads and same-origin redirects, and checks the account
 and exact repository-read permissions on identity requests. Use a separate
 reviewed profile for transfers through other hosts.
 
+For file downloads register a separate `hugging-face-read` broker with
+`pinned_downloads: true`, a dedicated issuer, proxy and CA. This narrows
+access to GET identity, owner-scoped model and dataset metadata for an exact
+40-character commit, and raw or resolved files under that commit. The
+broker accepts one signed Hub storage redirect for a resolved file after
+checking the revision, linked digest and size. It sends a new request to
+the US Hub Xet bridge on `us.aws.cdn.hf.co` without Hub credentials. It
+rejects other storage hosts, further redirects and ranges. Signed URLs
+stay inside the broker. Use a digest-verifying client and a bounded lease.
+Existing read and write policies retain their same-origin behavior.
+
 Use `hugging-face-write` for the established personal writer. It preserves
 the same origin and streams Hub request bodies. Before a write, Runvault
 checks the account, token name and exact personal repository permissions.
