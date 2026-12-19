@@ -6,6 +6,10 @@
   <!-- repo-tagline:end -->
 </p>
 
+<p align="center">
+  <a href="https://github.com/tsilva/runvault/blob/main/README.md#try-it-locally"><img src="https://img.shields.io/badge/Python%20%28tests%29-3.11%2B-blue" alt="Python (tests) 3.11+" /></a>
+</p>
+
 # Runvault
 
 Runvault is a local Rust proxy for operators who run agents and automation. A trusted launcher requests a short-lived session. The proxy checks each request against a fixed policy and authenticates matching requests without exposing long-lived service keys.
